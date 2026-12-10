@@ -1,11 +1,12 @@
-## DHT Crawler Pro 1.0.0
+## DHT Crawler Pro 1.0.1
 
-The first release of DHT Crawler Pro: everything in DHT Crawler, with more speed and more protection.
+Fixes found in a full check of 1.0.0:
 
-- **Ultra speed.** A fifth crawler speed above Extra fast: up to 600 DHT queries a second and 96 torrent details fetched at once. It can use several GB a day, so by default it runs only on Wi-Fi while the phone is charging and drops to Extra fast at other times (you can change this). The DHT nodes slider now goes up to 100,000.
-- **Up to 500,000 entries (the new default).** When the limit is reached, dead entries (no seeds reported) go first, oldest first. Favourites, your own imports and anything matching a saved search with search words are kept. Counts and the clear-out are built to stay quick at that size.
-- **Always encrypted.** The whole catalogue is encrypted with SQLCipher (AES-256), using a key sealed in your phone's security chip, so it can't be read if it is copied off the phone.
-- **Optional password, off by default.** The same protection as the Torus File Manager vault: Argon2id (64 MB, 3 passes), growing waits after three wrong passwords (up to 3 hours, and a restart doesn't shorten them), an optional erase after 10 wrong passwords, and optional fingerprint or face unlock.
-- Installs alongside DHT Crawler and starts with an empty catalogue.
+- With the password on, the catalogue's key is now removed from memory once the auto-lock time has passed while the app is in the background, and when the app is closed (unless the background crawler is running).
+- Fixed a rare freeze that could happen if the app locked at the moment the crawler was opening the catalogue.
+- If the phone can no longer read the catalogue's key while the password is on (for example after a security reset), the unlock screen now offers to start a new catalogue instead of leaving you stuck.
+- A failed clear-out no longer queues the crawler's latest finds a second time.
+
+Everything else is as in 1.0.0: Ultra speed, a 500,000-entry catalogue that clears out dead entries first, an always-encrypted catalogue and an optional password protected like the Torus File Manager vault.
 
 Download DHTCrawlerPro.apk below, or from https://torusapps.com/dhtcrawlerpro/
