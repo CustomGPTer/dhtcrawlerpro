@@ -1,9 +1,8 @@
-## DHT Crawler Pro 1.0.3
+## DHT Crawler Pro 1.0.4
 
-- Search now finds a word inside longer words in titles: Rambo finds Rambo2, RamboIII and FirstBloodRambo as well as (Rambo) and Rambo.First.Blood.
-- Whole-word matches are always listed first, with part-word matches underneath, in whichever sort you choose. Matched text is highlighted.
-- Quoted phrases, -exclusions and words under three letters still match whole words only.
+- Password boxes now hide what you type (shown as dots) on the lock screen and when turning on, changing or turning off the password, and in backup passphrase boxes.
+- Each box has an eye button: tap it to show what you typed, tap again to hide it.
 
-Installs over 1.0.2 and keeps your catalogue and password.
+Installs over 1.0.3 and keeps your catalogue and password.
 
 Download DHTCrawlerPro.apk below, or from https://torusapps.com/dhtcrawlerpro/
