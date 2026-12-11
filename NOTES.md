@@ -1,7 +1,9 @@
-## DHT Crawler Pro 1.0.2
+## DHT Crawler Pro 1.0.3
 
-- The PRO badge on the app icon and on the unlock screen is redrawn; on the unlock screen its letters were drawn too tall and ran into the network symbol.
+- Search now finds a word inside longer words in titles: Rambo finds Rambo2, RamboIII and FirstBloodRambo as well as (Rambo) and Rambo.First.Blood.
+- Whole-word matches are always listed first, with part-word matches underneath, in whichever sort you choose. Matched text is highlighted.
+- Quoted phrases, -exclusions and words under three letters still match whole words only.
 
-Installs over 1.0.1 and keeps your catalogue and password. Everything else is as in 1.0.1: Ultra speed, a 500,000-entry catalogue that clears out dead entries first, an always-encrypted catalogue and an optional password protected like the Torus File Manager vault.
+Installs over 1.0.2 and keeps your catalogue and password.
 
 Download DHTCrawlerPro.apk below, or from https://torusapps.com/dhtcrawlerpro/
