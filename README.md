@@ -12,14 +12,33 @@
 
 Everything in DHT Crawler, plus an Ultra crawler speed, room for 500,000 entries that clears out dead ones first, and a catalogue that is always encrypted, with an optional password protected like the Torus File Manager vault.
 
-- Everything in DHT Crawler, plus:
-- **Ultra speed:** up to 600 DHT queries a second and 96 fetches at once. By default it runs only on Wi-Fi while charging.
-- **500,000-entry catalogue:** when it is full, dead entries go first. Favourites and your own imports are kept.
-- **Always encrypted:** the catalogue is encrypted (AES-256) with a key held in the phone's security chip. An optional password (off by default) locks it, with Argon2id, growing waits after wrong passwords and an optional erase after 10.
-- No account, no adverts, no tracking. Nothing is uploaded.
-- Android 10 or later.
+### Pro
 
-> **Please read before you download:** Some uses of DHT Crawler Pro can break the law. [What the law says](https://torusapps.com/law/#dhtcrawlerpro).
+- **Ultra speed:** A fifth speed above Extra fast: up to 600 DHT queries a second and 96 torrents' details fetched at once. It can use several GB a day, so by default it runs only on Wi-Fi while charging and drops to Extra fast at other times.
+- **Room for 500,000:** The storage limit starts at 500,000 entries. When it is full, dead entries (no seeds reported) go first, oldest first. Favourites, your own imports and matches for saved searches with search words are kept.
+- **Always encrypted:** The whole catalogue is encrypted with SQLCipher (AES-256). Its key is sealed in your phone's security chip, so the catalogue can't be read if it is copied off the phone.
+- **Optional password:** Off until you turn it on. Checked with Argon2id like the Torus File Manager vault, with growing waits after wrong guesses, an optional erase after 10, and fingerprint or face unlock.
+- **Searches more of the DHT:** The DHT nodes slider goes up to 100,000, so Ultra has more of the network to sample.
+
+### Finding
+
+- **Background crawler:** Off until you switch it on. Runs with a notification you can stop from at any time, and picks up again after a restart if you left it on.
+- **Your own imports:** Add .torrent files and magnet links. Every file is checked before it is saved.
+- **Availability checks:** Ask the DHT how many people are sharing one entry, only when you tap Check.
+
+### Your rules
+
+- **When it runs:** Wi-Fi only, any allowed connection, or Wi-Fi and charging. Optional VPN-only mode.
+- **Gentle on the phone:** Gentle, Normal, Fast, Extra fast or Ultra speed. Pauses for Battery Saver and low battery, with a daily mobile-data limit.
+- **What it keeps:** Adult content and your blocked keywords skipped by default. A storage limit (500,000 to start) that never removes favourites or your own imports.
+- **How far it searches:** Choose how many DHT nodes the crawler keeps in touch with, from 1,000 to 100,000 (10,000 to start).
+
+### Keeping it
+
+- **Search that works:** Whole words, word starts, phrases and words to leave out. Filter by type, size, seeds, how new and quality (4K, HDR, x265 and more), sort by seeds or size, and save searches that tell you about new finds.
+- **Tidy results:** Site adverts trimmed from names, the 4K and 1080p copies of one episode grouped together, and junk hidden. The original name is always kept.
+- **English titles:** Russian, Chinese and Japanese names shown in English, translated on your phone, and found with English words in Search.
+- **Export and back up:** Export a search, your favourites or everything as a web page you can search offline, a spreadsheet, a magnet list or a database backup that opens on a computer and moves to another phone. Passphrase-encrypted backups too.
 
 ## Download the DHT Crawler Pro APK
 
