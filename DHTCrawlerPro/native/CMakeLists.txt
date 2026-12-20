@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.18)
+project(dhttranslate CXX C)
+# Mozilla's Bergamot inference engine (github.com/mozilla/translations, folder "inference").
+set(BERGAMOT_DIR "" CACHE PATH "Path to mozilla/translations/inference")
+add_subdirectory(${BERGAMOT_DIR} bergamot EXCLUDE_FROM_ALL)
+add_library(dhttranslate SHARED translate_jni.cpp translate_core.cpp)
+target_link_libraries(dhttranslate PRIVATE bergamot-translator-source log)
+target_link_options(dhttranslate PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384)
+# Desktop/emulator test tool: translate-cli model lex vocab < titles.txt  (link with -static and stub liblog/libandroid to run under qemu-aarch64)
+add_executable(translate-cli EXCLUDE_FROM_ALL translate_cli.cpp translate_core.cpp)
+target_link_libraries(translate-cli PRIVATE bergamot-translator-source)

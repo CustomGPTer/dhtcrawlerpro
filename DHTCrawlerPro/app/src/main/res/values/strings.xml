@@ -1,0 +1,24 @@
+<resources>
+    <color name="launcher_background">#161618</color>
+    <string name="vpn_reminder">VPN reminder</string>
+    <string name="allow_metered">Allow metered connections</string>
+    <string name="compact_search">Compact search results</string>
+    <string name="record_history">Record search history</string>
+    <string name="allow_biometrics">Unlock with fingerprint or face</string>
+    <string name="erase_after_ten">Erase the catalogue after 10 wrong passwords</string>
+    <string name="crawl_ultra_guard">Ultra only on Wi-Fi while charging</string>
+    <string name="crawl_background">Crawl in the background</string>
+    <string name="crawl_vpn_only">Only crawl while a VPN is active</string>
+    <string name="crawl_pause_saver">Pause while Battery Saver is on</string>
+    <string name="crawl_skip_adult">Skip adult content</string>
+    <string name="translate_titles">Translate Russian, Chinese and Japanese titles to English</string>
+    <string name="translate_show">Show English under foreign titles</string>
+    <string name="crawl_skip_blocked">Don\'t save entries with blocked keywords</string>
+    <string name="clean_titles">Clean up titles</string>
+    <string name="group_versions">Group versions of the same title</string>
+    <string name="add_trackers">Add public trackers to magnet links</string>
+    <string name="alert_new">Tell me when the crawler finds new matches</string>
+    <string name="searching">Searching…</string>
+    <string name="unlock">Unlock</string>
+    <string name="unlock_biometrics">Unlock with fingerprint or face</string>
+</resources>

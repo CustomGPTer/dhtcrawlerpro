@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:">
+<title>DHT Crawler catalogue</title>
+<style>
+:root{--navy:#08111e;--card:#111f32;--line:#223a4e;--cyan:#05d1e0;--green:#00d299;--white:#e8f3fe;--muted:#91a5be;--violet:#a78cfa}
+*{box-sizing:border-box}
+body{margin:0;background:linear-gradient(135deg,#072333,var(--navy) 50%,#18122c);background-attachment:fixed;color:var(--white);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{position:sticky;top:0;z-index:2;background:rgba(8,17,30,.96);border-bottom:1px solid var(--line);padding:12px 16px 10px}
+.wrap{max-width:980px;margin:0 auto}
+.crumb{color:var(--cyan);font-weight:700;font-size:12px;letter-spacing:.06em}
+h1{margin:2px 0 8px;font-size:24px}
+input[type=search],select{background:var(--card);color:var(--white);border:1px solid var(--line);border-radius:14px;padding:11px 14px;font:inherit}
+input[type=search]{width:100%;font-size:16px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.bar select{padding:8px 10px;border-radius:12px;font-size:14px}
+.count{color:var(--muted);font-size:13px;margin-top:8px}
+main{padding:12px 16px 40px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:14px 16px;margin:10px 0}
+.t{font-weight:700;font-size:16px;word-break:break-word}
+.o{color:var(--muted);font-size:12px;word-break:break-all;margin-top:2px}
+.en{color:#c4d6f0;font-size:13px;margin-top:2px}
+.m{color:var(--cyan);font-size:13px;margin-top:6px}
+.s{color:var(--green);font-size:12px}
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+button,.btn{background:#0c202d;color:var(--cyan);border:1px solid #185564;border-radius:12px;padding:8px 12px;font:600 13px system-ui,sans-serif;cursor:pointer;text-decoration:none}
+button.primary,.btn.primary{background:linear-gradient(90deg,var(--cyan),var(--green));color:var(--navy);border:0}
+pre{white-space:pre-wrap;word-break:break-all;color:var(--muted);font-size:12px;max-height:340px;overflow:auto;background:#0b1726;border-radius:10px;padding:10px;margin:10px 0 0}
+.empty{color:var(--muted);text-align:center;padding:40px 10px}
+.load{border:1px dashed var(--line);border-radius:18px;padding:22px;text-align:center;margin:14px 0}
+mark{background:rgba(5,209,224,.25);color:inherit;border-radius:3px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--cyan);color:var(--navy);padding:9px 16px;border-radius:12px;font-weight:700;display:none}
+footer{color:var(--muted);font-size:12px;text-align:center;padding:10px 16px 30px}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+<div class="crumb">DHT CRAWLER / CATALOGUE</div>
+<h1 id="heading">Catalogue</h1>
+<input id="q" type="search" placeholder="Search titles, files or infohash" autocomplete="off" spellcheck="false">
+<div class="bar">
+<select id="type"><option value="">All types</option></select>
+<select id="size"><option value="">Any size</option><option value="0-1">Under 1 GB</option><option value="1-5">1–5 GB</option><option value="5-20">5–20 GB</option><option value="20-">20 GB+</option></select>
+<select id="seeds"><option value="0">Any seeds</option><option value="1">1+ seeds</option><option value="10">10+ seeds</option><option value="50">50+ seeds</option><option value="100">100+ seeds</option></select>
+<select id="sort"><option>Best match</option><option>Newest</option><option>Most seeds</option><option>Largest</option><option>Smallest</option><option>A–Z</option></select>
+</div>
+<div class="count" id="count">Loading…</div>
+</div></header>
+<main class="wrap">
+<div class="load" id="loader" hidden>
+<p><b>Open a DHT Crawler database backup</b><br><span style="color:var(--muted)">Choose the <code>catalogue.db</code> file from the backup zip. It is read on this device only; nothing is uploaded.</span></p>
+<input type="file" id="file" accept=".db,.sqlite,.sqlite3,application/octet-stream"><p id="loadmsg" style="color:var(--muted)"></p>
+</div>
+<div id="list"></div>
+<div style="text-align:center"><button id="more" hidden>Show more</button></div>
+</main>
+<footer id="foot"></footer>
+<div class="toast" id="toast"></div>
+<script id="meta" type="application/json">__META__</script>
+<script id="data" type="application/json">__DATA__</script>
+<script>/*__SQLJS__*/</script>
+<script>
+"use strict";
+// Row: [clean, original, hash, size, category, files, seeds, peers, added, checked, favourite, crawled, titleEn]
+const meta = JSON.parse(document.getElementById("meta").textContent);
+let rows = JSON.parse(document.getElementById("data").textContent);
+let sqlDb = null, shown = 0, matches = [];
+const $ = id => document.getElementById(id);
+const labels = {Books: "Ebooks", Applications: "Software"};
+const trackers = meta.trackers || [];
+function fmtSize(n){ if(n < 0) return "Size unknown"; if(n < 1024) return n + " B"; const u=["KB","MB","GB","TB","PB"]; let x=n/1024,i=0; while(x>=1024&&i<u.length-1){x/=1024;i++} return x.toFixed(1)+" "+u[i]; }
+function fmtDate(ms){ if(!ms) return ""; const d=new Date(ms); return d.toLocaleDateString("en-GB"); }
+function magnet(r){ return "magnet:?xt=urn:btih:"+r[2]+"&dn="+encodeURIComponent(r[1])+(r[3]>=0?"&xl="+r[3]:"")+trackers.map(t=>"&tr="+encodeURIComponent(t)).join(""); }
+function toast(s){ const t=$("toast"); t.textContent=s; t.style.display="block"; clearTimeout(toast.h); toast.h=setTimeout(()=>t.style.display="none",1600); }
+function copy(text, what){
+  const done=()=>toast(what+" copied");
+  if(navigator.clipboard && window.isSecureContext){ navigator.clipboard.writeText(text).then(done,()=>fallback()); } else fallback();
+  function fallback(){ const a=document.createElement("textarea"); a.value=text; a.style.position="fixed"; a.style.opacity="0"; document.body.appendChild(a); a.select(); try{document.execCommand("copy"); done();}catch(e){prompt("Copy this:",text)} a.remove(); }
+}
+const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+function esc(s){ return s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"); }
+function parse(q){
+  const out=[]; for(const m of (q.trim().match(/-?"[^"]+"|\S+/g)||[]).slice(0,12)){
+    let w=m, neg=w.startsWith("-")&&w.length>1; if(neg) w=w.slice(1);
+    const phrase=w.startsWith('"')&&w.endsWith('"')&&w.length>=2; w=w.replace(/^"+|"+$/g,"");
+    const prefix=!phrase&&w.endsWith("*")&&w.length>1; if(prefix) w=w.replace(/\*+$/,"");
+    const pieces=w.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean); if(!pieces.length) continue;
+    const isCjk=cjk.test(w), hex=/^[0-9a-f]{6,40}$/i.test(w)&&!neg;
+    const re=isCjk?null:new RegExp("(?<![\\p{L}\\p{N}])"+pieces.map(esc).join("[^\\p{L}\\p{N}]+")+(prefix?"":"(?![\\p{L}\\p{N}])"),"iu");
+    out.push({w,neg,re,isCjk,hex,low:w.toLowerCase()});
+  } return out;
+}
+function hit(t,r){
+  if(t.hex && r[2].startsWith(t.low)) return true;
+  if(t.isCjk){ return [r[1],r[12]||"",r[5]].some(s=>s.toLowerCase().includes(t.low)); }
+  return t.re.test(r[1])||t.re.test(r[0])||(r[12]&&t.re.test(r[12]))||t.re.test(r[5]);
+}
+function titleHits(terms,r){ let n=0; for(const t of terms) if(!t.neg&&(t.isCjk?(r[1]+" "+(r[12]||"")).toLowerCase().includes(t.low):(t.re.test(r[1])||t.re.test(r[0])||(r[12]&&t.re.test(r[12]))))) n++; return n; }
+function run(){
+  const terms=parse($("q").value), type=$("type").value, minSeeds=+$("seeds").value, sort=$("sort").value;
+  const [lo,hi]=($("size").value||"-").split("-").map(x=>x===""?null:+x*1073741824);
+  matches=[];
+  for(const r of rows){
+    if(type&&r[4]!==type) continue;
+    if(minSeeds&&r[6]<minSeeds) continue;
+    if(lo!==null&&r[3]<lo) continue;
+    if(hi!==null&&(r[3]<0||r[3]>=hi)) continue;
+    let ok=true; for(const t of terms){ if(hit(t,r)===t.neg){ok=false;break} } if(ok) matches.push(r);
+  }
+  const by={ "Newest":(a,b)=>b[8]-a[8], "Most seeds":(a,b)=>b[6]-a[6]||b[7]-a[7], "Largest":(a,b)=>b[3]-a[3], "Smallest":(a,b)=>(a[3]<0)-(b[3]<0)||a[3]-b[3], "A–Z":(a,b)=>a[0].localeCompare(b[0],"en-GB",{sensitivity:"base"}) };
+  if(sort==="Best match"&&terms.some(t=>!t.neg)){ const s=new Map(); for(const r of matches) s.set(r,titleHits(terms,r)); matches.sort((a,b)=>s.get(b)-s.get(a)||b[6]-a[6]||b[8]-a[8]); }
+  else matches.sort(by[sort]||by["Newest"]);
+  $("count").textContent=matches.length.toLocaleString("en-GB")+" of "+rows.length.toLocaleString("en-GB")+" · whole words; use * for word starts, \"quotes\" for a phrase, -word to exclude";
+  $("list").textContent=""; shown=0; more();
+}
+function el(tag,cls,text){ const e=document.createElement(tag); if(cls) e.className=cls; if(text!=null) e.textContent=text; return e; }
+function card(r){
+  const c=el("div","card"); c.appendChild(el("div","t",r[0]));
+  if(r[0]!==r[1]) c.appendChild(el("div","o",r[1]));
+  if(r[12]) c.appendChild(el("div","en","EN  "+r[12]));
+  const files=r[5]?r[5].split("\n").length:0;
+  c.appendChild(el("div","m",[labels[r[4]]||r[4],fmtSize(r[3]),files>1?files+" files":null,r[11]?"Crawled":"Imported",r[10]?"★ Favourite":null].filter(Boolean).join("  ·  ")));
+  c.appendChild(el("div","s",(r[6]>=0?"~"+r[6]+" seeds · ":"")+(r[7]>=0?r[7]+" peer reports · ":"")+"first seen "+fmtDate(r[8])));
+  c.appendChild(el("div","o",r[2]));
+  const b=el("div","btns");
+  const m=el("button","primary","Copy magnet"); m.onclick=()=>copy(magnet(r),"Magnet link"); b.appendChild(m);
+  const o=el("a","btn","Open"); o.href=magnet(r); b.appendChild(o);
+  const h=el("button",null,"Copy hash"); h.onclick=()=>copy(r[2],"Infohash"); b.appendChild(h);
+  if(r[5]){ const f=el("button",null,"Files"); let pre=null; f.onclick=()=>{ if(pre){pre.remove();pre=null;return} let text=r[5]; if(sqlDb){ try{ const s=sqlDb.prepare("SELECT files FROM entries WHERE hash=?"); s.bind([r[2]]); if(s.step()) text=s.get()[0]||text; s.free(); }catch(e){} } pre=el("pre",null,text); c.appendChild(pre); }; b.appendChild(f); }
+  c.appendChild(b); return c;
+}
+function more(){
+  const list=$("list"), end=Math.min(matches.length,shown+100);
+  if(!matches.length) list.appendChild(el("div","empty",rows.length?"No matching entries.":"No entries loaded."));
+  for(;shown<end;shown++) list.appendChild(card(matches[shown]));
+  $("more").hidden=shown>=matches.length;
+}
+function types(){ const sel=$("type"); while(sel.options.length>1) sel.remove(1); [...new Set(rows.map(r=>r[4]))].sort().forEach(t=>{const o=el("option",null,labels[t]||t); o.value=t; sel.appendChild(o);}); }
+let timer=0; $("q").addEventListener("input",()=>{clearTimeout(timer); timer=setTimeout(run, rows.length>50000?350:150)});
+["type","size","seeds","sort"].forEach(id=>$(id).addEventListener("change",run));
+$("more").onclick=more;
+function b64(s){ const bin=atob(s), out=new Uint8Array(bin.length); for(let i=0;i<bin.length;i++) out[i]=bin.charCodeAt(i); return out; }
+async function openDb(file){
+  const msg=$("loadmsg"); msg.textContent="Reading "+file.name+"…";
+  try{
+    const SQL=await initSqlJs({wasmBinary:b64(window.SQLJS_WASM)});
+    const db=new SQL.Database(new Uint8Array(await file.arrayBuffer()));
+    const cols=new Set(); const ti=db.exec("PRAGMA table_info(entries)"); if(!ti.length) throw new Error("This file has no DHT Crawler catalogue in it.");
+    ti[0].values.forEach(v=>cols.add(v[1]));
+    if(!cols.has("hash")||!cols.has("title")) throw new Error("This file has no DHT Crawler catalogue in it.");
+    const c=(n,d)=>cols.has(n)?n:d;
+    const q="SELECT "+[c("clean_title","title"),"title","hash",c("size","-1"),c("category","'Other'"),cols.has("files")?"substr(files,1,3000)":"''",c("seeds","-1"),c("peers","-1"),c("added","0"),c("checked","0"),c("favourite","0"),cols.has("crawled")?"crawled":c("source","0"),c("title_en","''")].join(",")+" FROM entries";
+    const s=db.prepare(q), out=[]; while(s.step()){ const v=s.get(); v[10]=!!v[10]; v[11]=!!v[11]; v[12]=v[12]||""; v[5]=v[5]||""; out.push(v); } s.free();
+    rows=out; sqlDb=db; msg.textContent="Loaded "+rows.length.toLocaleString("en-GB")+" entries from "+file.name+". Open another file to switch.";
+    $("heading").textContent=file.name; types(); run();
+  }catch(e){ msg.textContent="Couldn't open that file: "+(e&&e.message?e.message:e); }
+}
+if(meta.mode==="db"){ $("loader").hidden=false; $("file").addEventListener("change",e=>{ if(e.target.files[0]) openDb(e.target.files[0]); }); }
+$("heading").textContent=meta.title||"Catalogue";
+$("foot").textContent=(meta.app||"DHT Crawler")+(meta.exported?" · exported "+new Date(meta.exported).toLocaleString("en-GB"):"")+(meta.note?" · "+meta.note:"")+" · Works offline. Nothing on this page is sent anywhere.";
+types(); run();
+</script>
+</body>
+</html>

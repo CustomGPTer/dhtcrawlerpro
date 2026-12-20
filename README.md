@@ -8,6 +8,29 @@
 
 <p align="center"><img src="screens/dhtcrawlerpro-1.webp" width="220" alt="DHT Crawler Pro screen 1"> <img src="screens/dhtcrawlerpro-2.webp" width="220" alt="DHT Crawler Pro screen 2"> <img src="screens/dhtcrawlerpro-3.webp" width="220" alt="DHT Crawler Pro screen 3"></p>
 
+## Open source
+
+DHT Crawler Pro is free and open source under the [GNU GPL version 3](LICENSE), with the additional terms in [NOTICE](NOTICE). Anyone can read the code, check what it does and build it themselves.
+
+- **Source code:** the [`DHTCrawlerPro/`](DHTCrawlerPro/) folder.
+- **How it is secured:** [SECURITY.md](SECURITY.md) explains what it protects against and how.
+- **Every release is checked:** the [Verify release](../../actions/workflows/verify.yml) workflow builds DHT Crawler Pro from this code and confirms the published APK matches it file for file (apart from its signature).
+- **Forks are welcome,** but they must keep the credit "Based on DHT Crawler Pro by Jonathan Jackson – torusapps.com" in their About screen, use their own name and icon, and stay under GPL-3.0.
+- **Questions and ideas:** [Torus Apps community](https://github.com/CustomGPTer/torus-community/discussions).
+
+### Build it yourself
+
+JDK 21 and the Android SDK (platform 35, build tools 37.0.0):
+
+```
+cd DHTCrawlerPro
+echo "sdk.dir=/path/to/android-sdk" > local.properties
+./gradlew assembleRelease
+python3 ../.github/verify_apk.py DHTCrawlerPro.apk app/build/outputs/apk/release/app-release-unsigned.apk
+```
+
+Without a `keystore.properties` file the build is left unsigned. The last line compares your build with an APK downloaded from torusapps.com or the Releases page.
+
 ## Security and privacy at a glance
 
 - **Always encrypted.** The whole catalogue is encrypted with SQLCipher (AES-256), whether you set a password or not.
@@ -65,6 +88,6 @@ Full details: [privacy policy](https://torusapps.com/dhtcrawlerpro/privacy/) and
 
 ---
 
-DHT Crawler Pro is developed by Jonathan Jackson and is one of the free Android apps at [Torus Apps](https://torusapps.com/), all with no adverts and no tracking. Questions: [hello@torusapps.com](mailto:hello@torusapps.com).
+DHT Crawler Pro is developed by Jonathan Jackson, is open source under GPL-3.0, and is one of the free Android apps at [Torus Apps](https://torusapps.com/), all with no adverts and no tracking. Questions: [hello@torusapps.com](mailto:hello@torusapps.com).
 
 If it's useful to you, you can [buy me a coffee](https://torusapps.com/coffee?from=github). Even one helps, and nothing is ever locked.
