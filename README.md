@@ -8,6 +8,15 @@
 
 <p align="center"><img src="screens/dhtcrawlerpro-1.webp" width="220" alt="DHT Crawler Pro screen 1"> <img src="screens/dhtcrawlerpro-2.webp" width="220" alt="DHT Crawler Pro screen 2"> <img src="screens/dhtcrawlerpro-3.webp" width="220" alt="DHT Crawler Pro screen 3"></p>
 
+## Security and privacy at a glance
+
+- **Always encrypted.** The whole catalogue is encrypted with SQLCipher (AES-256), whether you set a password or not.
+- **Key sealed in your phone's security chip.** If the catalogue file is copied off the phone, it can't be opened.
+- **Vault-strength password.** Optional, checked with Argon2id, with growing waits after wrong guesses, an optional erase after 10, and fingerprint or face unlock.
+- **Encrypted connections only.** Unencrypted (http://) traffic is blocked, and there's an optional VPN-only mode.
+- **Passphrase-encrypted backups.** Move your catalogue to another phone without exposing it.
+- **Checked, not claimed.** No adverts, no trackers, no analytics, no account. The [X-ray on torusapps.com](https://torusapps.com/dhtcrawlerpro/) gives DHT Crawler Pro a privacy score of 97 (Excellent).
+
 ## About DHT Crawler Pro
 
 Everything in DHT Crawler, plus an Ultra crawler speed, room for 500,000 entries that clears out dead ones first, and a catalogue that is always encrypted, with an optional password protected like the Torus File Manager vault.
