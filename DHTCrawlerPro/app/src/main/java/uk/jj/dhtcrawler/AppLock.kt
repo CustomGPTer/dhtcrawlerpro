@@ -5,6 +5,7 @@ package uk.jj.dhtcrawler
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
@@ -34,70 +35,119 @@ class LockStore(private val context: Context) {
 
 /**
  * Optional fingerprint or face unlock, as in the Torus File Manager vault: the catalogue key is
- * wrapped by a security-chip key that only works after a strong biometric check, and that key is
+ * wrapped by an Android Keystore key that only works after a strong biometric check, and that key is
  * invalidated if a new fingerprint or face is added to the phone.
  */
 object CatalogueBiometrics {
     private const val ALIAS = "dhtcrawlerpro-biometric-v1"
     private fun saved(c: Context) = File(c.filesDir, "catalogue-biometric")
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-    @Volatile private var active: CancellationSignal? = null
-    fun enrolled(c: Context) = saved(c).isFile
-    fun forget(c: Context) { saved(c).delete(); try { store().deleteEntry(ALIAS) } catch (_: Exception) { } }
-    fun cancel() { val s = active; active = null; s?.cancel() }
+    private data class Prompt(val owner:Activity, val signal:CancellationSignal)
+    @Volatile private var active: Prompt? = null
+    fun enrolled(c: Context) = saved(c).let { it.isFile && it.length() == 60L }
+    fun forget(c: Context): Boolean {
+        var ok = true
+        val f = saved(c)
+        for (file in listOf(f, File(f.parentFile, "catalogue-biometric.new"))) {
+            if (file.exists() && (!file.delete() || file.exists())) ok = false
+        }
+        return try {
+            val ks = store()
+            if (ks.containsAlias(ALIAS)) ks.deleteEntry(ALIAS)
+            ok && !ks.containsAlias(ALIAS)
+        } catch (_: Exception) { false }
+    }
+    fun cancel(owner:Activity?=null) {
+        val request = active ?: return
+        if (owner != null && request.owner !== owner) return
+        active = null
+        request.signal.cancel()
+    }
+    private const val USE_PASSWORD = "Use your password to continue."
 
-    /** Only reached on Android 11+ (checked first). */
+    /** Null is emitted only after a verified enrolment write. */
     @android.annotation.TargetApi(30)
     fun enroll(activity: Activity, onResult: (String?) -> Unit) {
         try {
             require(Build.VERSION.SDK_INT >= 30 && LockStore.biometricAvailable(activity)) { "Set up a fingerprint or face unlock on this phone first." }
-            require(CatalogueKey.isOpen && CatalogueKey.passwordOn(activity)) { "Turn on the password first." }
-            forget(activity)
+            val session = CatalogueKey.generation
+            require(CatalogueKey.isCurrent(session) && !CatalogueKey.uiLocked && CatalogueKey.passwordOn(activity)) { "Unlock the catalogue and turn on the password first." }
+            check(forget(activity)) { "Could not clear the previous enrolment. Try again." }
             val key = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
                 init(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256).setUserAuthenticationRequired(true)
                     .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG).setInvalidatedByBiometricEnrollment(true).build())
             }.generateKey()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
-            prompt(activity, "Turn on fingerprint or face unlock", cipher) { c, error ->
-                if (c == null) { onResult(error); return@prompt }
-                try {
-                    val clear = CatalogueKey.keyForWrapping()
-                    try {
-                        val f = saved(activity); val staging = File(f.parentFile, "catalogue-biometric.new")
-                        try { java.io.FileOutputStream(staging).use { it.write(c.iv + c.doFinal(clear)); it.fd.sync() }; java.nio.file.Files.move(staging.toPath(), f.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING) } finally { staging.delete() }
-                    } finally { clear.fill(0) }
-                    onResult(null)
-                } catch (e: Exception) { onResult(e.message ?: "Unable to turn on biometric unlock") }
+            prompt(activity, "Turn on fingerprint or face unlock", cipher, "Cancel") { c, error ->
+                if (c == null) { forget(activity); onResult(error ?: "Biometric setup cancelled."); return@prompt }
+                val failure = try {
+                    synchronized(CatalogueKey) {
+                        check(CatalogueKey.isCurrent(session) && !CatalogueKey.uiLocked && CatalogueKey.passwordOn(activity))
+                        val clear = CatalogueKey.keyForWrapping()
+                        try {
+                            val f = saved(activity)
+                            val staging = File(f.parentFile, "catalogue-biometric.new")
+                            val encoded = c.iv + c.doFinal(clear)
+                            check(encoded.size == 60)
+                            try {
+                                java.io.FileOutputStream(staging).use { it.write(encoded); it.fd.sync() }
+                                java.nio.file.Files.move(staging.toPath(), f.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                                check(f.readBytes().contentEquals(encoded) && store().containsAlias(ALIAS))
+                            } finally { staging.delete() }
+                        } finally { clear.fill(0) }
+                    }
+                    null
+                } catch (_: Exception) { forget(activity); "Unable to save biometric unlock. Your password still works." }
+                onResult(failure)
             }
         } catch (e: Exception) { onResult(e.message ?: "Biometric setup failed") }
     }
 
-    /** Only reached on Android 11+ (checked first). */
+    /** A successful auth returns an explicit one-time ticket. Errors and fallback never return one. */
     @android.annotation.TargetApi(30)
-    fun unlock(activity: Activity, onResult: (String?) -> Unit) {
+    fun unlock(activity: Activity, request: String, onResult: (Intent?, String?) -> Unit) {
         try {
             require(Build.VERSION.SDK_INT >= 30 && enrolled(activity) && LockStore.biometricAvailable(activity))
-            val bytes = saved(activity).readBytes(); require(bytes.size > 28)
+            val bytes = saved(activity).readBytes()
+            require(bytes.size == 60)
             val key = store().getKey(ALIAS, null) as SecretKey
             val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOfRange(0, 12))) }
-            prompt(activity, "Unlock DHT Crawler Pro", cipher) { c, error ->
-                if (c == null) { onResult(error); return@prompt }
-                try { CatalogueKey.unlockWith(activity, c.doFinal(bytes.copyOfRange(12, bytes.size))); onResult(null) } catch (_: Exception) { onResult("Unable to unlock. Use your password.") }
+            prompt(activity, "Unlock DHT Crawler Pro", cipher, "Use password") { c, error ->
+                if (c == null) { onResult(null, error ?: USE_PASSWORD); return@prompt }
+                val ticket = try {
+                    CatalogueKey.unlockWith(activity, c.doFinal(bytes.copyOfRange(12, bytes.size)), request)
+                } catch (_: Exception) { null }
+                onResult(ticket, if (ticket == null) "Unable to unlock. Use your password." else null)
             }
-        } catch (_: Exception) { forget(activity); onResult("Fingerprint or face unlock is no longer available (a new fingerprint or face may have been added). Use your password, then turn it on again in Settings.") }
+        } catch (e: Exception) {
+            if (e is android.security.keystore.KeyPermanentlyInvalidatedException) forget(activity)
+            onResult(null, "Biometric unlock is unavailable. Use your password, then turn biometrics on again if needed.")
+        }
     }
 
-    /** Only reached on Android 11+ (checked first). */
     @android.annotation.TargetApi(30)
-    private fun prompt(activity: Activity, title: String, cipher: Cipher, result: (Cipher?, String?) -> Unit) {
-        cancel(); val signal = CancellationSignal(); active = signal
-        val callback = object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult) { if (active !== signal) return; active = null; result(r.cryptoObject?.cipher, null) }
-            override fun onAuthenticationError(code: Int, message: CharSequence) { if (active !== signal) return; active = null; result(null, message.toString()) }
+    private fun prompt(activity: Activity, title: String, cipher: Cipher, negative: String, result: (Cipher?, String?) -> Unit) {
+        cancel()
+        val pending = Prompt(activity, CancellationSignal())
+        active = pending
+        fun resolve(c: Cipher?, error: String?) {
+            if (active !== pending) return
+            active = null
+            if (activity.isFinishing || activity.isDestroyed) return
+            if (c !== cipher) result(null, error ?: "Biometric authentication was not completed.")
+            else result(c, null)
         }
-        BiometricPrompt.Builder(activity).setTitle(title).setSubtitle("Privacy by design").setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setNegativeButton("Use password", activity.mainExecutor) { _, _ -> if (active === signal) { active = null; signal.cancel(); result(null, null) } }
-            .build().authenticate(BiometricPrompt.CryptoObject(cipher), signal, activity.mainExecutor, callback)
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult) = resolve(r.cryptoObject?.cipher, null)
+            override fun onAuthenticationError(code: Int, message: CharSequence) = resolve(null, message.toString())
+        }
+        try {
+            BiometricPrompt.Builder(activity).setTitle(title).setSubtitle("Privacy by design").setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                .setNegativeButton(negative, activity.mainExecutor) { _, _ ->
+                    resolve(null, if (negative == "Cancel") "Biometric setup cancelled." else USE_PASSWORD)
+                    pending.signal.cancel()
+                }.build().authenticate(BiometricPrompt.CryptoObject(cipher), pending.signal, activity.mainExecutor, callback)
+        } catch (e: Exception) { cancel(activity); throw e }
     }
 }

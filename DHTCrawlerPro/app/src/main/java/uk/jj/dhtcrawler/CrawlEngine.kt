@@ -114,34 +114,77 @@ class CrawlEngine(
 
     // ---------------------------------------------------------------- lifecycle
 
-    @Synchronized fun start() {
-        if (active) return
-        active = true
+    // Worker code never takes the lifecycle monitor. A worker refilling tokens
+    // can finish while stop() is waiting for it to exit.
+    private val lifecycle = Any()
+    @Volatile private var route: DhtRoute? = null
+
+    /** Only for the loopback test fixtures. Production must supply a bound route. */
+    fun start() {
+        check(bootstrap.all { it.first == "127.0.0.1" })
+        start(object : DhtRoute() {
+            override fun permitted() = true
+            override fun bind(socket: DatagramSocket) {}
+            override fun bind(socket: Socket) {}
+            override fun resolveHost(host: String) = listOf(InetAddress.getByAddress(byteArrayOf(127,0,0,1)))
+        })
+    }
+
+    fun start(connection: DhtRoute) = synchronized(lifecycle) {
+        if (active) {
+            if (connection !== route) connection.close()
+            return@synchronized
+        }
         val gen = ++generation
         nodeId = ByteArray(20).also(random::nextBytes)
-        val s = try { DatagramSocket(null).apply { reuseAddress = true; soTimeout = 500; receiveBufferSize = 4 shl 20; bind(InetSocketAddress(0)) } } catch (e: Exception) { active = false; throw e }
-        socket = s
-        threads.clear()
-        threads += Thread({ receiveLoop(s, gen) }, "dht-receive")
-        threads += Thread({ sampleLoop(gen) }, "dht-sampler")
-        for (i in 0 until MAX_FETCHERS) threads += Thread({ fetchLoop(i, gen) }, "dht-fetch-$i")
-        threads.forEach { it.isDaemon = true; it.start() }
+        route = connection
+        try {
+            val s = connection.datagram().apply {
+                reuseAddress = true
+                soTimeout = 500
+                receiveBufferSize = 4 shl 20
+                if (!isBound) bind(InetSocketAddress(0))
+            }
+            connection.verify()
+            socket = s
+            active = true
+            threads += Thread({ receiveLoop(s, gen) }, "dht-receive")
+            threads += Thread({ sampleLoop(gen) }, "dht-sampler")
+            for (i in 0 until MAX_FETCHERS) threads += Thread({ fetchLoop(i, gen) }, "dht-fetch-$i")
+            threads.forEach { it.isDaemon = true; it.start() }
+        } catch (e: Throwable) {
+            stop()
+            throw e
+        }
     }
 
-    @Synchronized fun stop() {
-        if (!active) return
+    fun stop() = synchronized(lifecycle) {
         active = false
         generation++
-        socket?.close(); socket = null
+        route?.close()
+        socket = null
         threads.forEach { it.interrupt() }
-        threads.forEach { try { it.join(1500) } catch (_: InterruptedException) { } }
+        var interrupted = false
+        for (thread in threads) {
+            if (thread === Thread.currentThread()) continue
+            while (thread.isAlive) try { thread.join() } catch (_: InterruptedException) { interrupted = true }
+        }
         threads.clear()
-        pending.values.forEach { try { it.callback(null) } catch (_: Exception) { } }
+        route = null
         pending.clear()
+        queue.clear()
+        seen.clear()
+        nodes.clear()
+        snapshot = emptyArray()
+        stats.nodes = 0
+        stats.queued = 0
         stats.activeFetches = 0
+        if (interrupted) Thread.currentThread().interrupt()
     }
 
-    private fun live(gen: Int) = active && gen == generation && !Thread.currentThread().isInterrupted
+    private fun live(gen: Int) = active && gen == generation && route?.revoked == false && !Thread.currentThread().isInterrupted
+    private fun incoming(n: Long) { stats.bytesIn.addAndGet(n); route?.account(n) }
+    private fun outgoing(n: Long) { stats.bytesOut.addAndGet(n); route?.account(n) }
 
     // ---------------------------------------------------------------- UDP / KRPC
 
@@ -162,19 +205,21 @@ class CrawlEngine(
     }
 
     private fun query(to: InetSocketAddress, method: String, args: Map<String, Any>, timeoutMs: Long = 2500, callback: (Reply?) -> Unit) {
+        if (!publicOk(to) || route?.revoked != false) return callback(null)
         val s = socket ?: return callback(null)
         val key = txn.incrementAndGet() and 0xFFFF
         val t = byteArrayOf((key shr 8).toByte(), key.toByte())
         val packet = Bencode.encode(mapOf("t" to t, "y" to "q", "q" to method, "a" to args + ("id" to nodeId)))
         pending[key] = Pending(to, System.currentTimeMillis() + timeoutMs, callback)
-        try { s.send(DatagramPacket(packet, packet.size, to)); stats.bytesOut.addAndGet(packet.size + 28L) }
+        try { s.send(DatagramPacket(packet, packet.size, to)); outgoing(packet.size + 28L) }
         catch (_: Exception) { pending.remove(key)?.callback?.invoke(null) }
     }
 
     private fun send(to: InetSocketAddress, message: Map<String, Any>) {
+        if (!publicOk(to) || route?.revoked != false) return
         val s = socket ?: return
         val packet = Bencode.encode(message)
-        try { s.send(DatagramPacket(packet, packet.size, to)); stats.bytesOut.addAndGet(packet.size + 28L) } catch (_: Exception) { }
+        try { s.send(DatagramPacket(packet, packet.size, to)); outgoing(packet.size + 28L) } catch (_: Exception) { }
     }
 
     private fun receiveLoop(s: DatagramSocket, gen: Int) {
@@ -182,7 +227,8 @@ class CrawlEngine(
         while (live(gen)) {
             val p = DatagramPacket(buf, buf.size)
             try { s.receive(p) } catch (_: java.net.SocketTimeoutException) { continue } catch (_: Exception) { if (!live(gen)) return; continue }
-            stats.bytesIn.addAndGet(p.length + 28L)
+            incoming(p.length + 28L)
+            if (!live(gen)) break
             val from = InetSocketAddress(p.address, p.port)
             val msg = try { Bencode.decode(buf.copyOf(p.length), 2048, 8) as? Map<*, *> } catch (_: Exception) { null } ?: continue
             try { handle(msg, from) } catch (_: Exception) { }
@@ -311,7 +357,7 @@ class CrawlEngine(
     }
 
     private fun resolveBootstrap(): List<InetSocketAddress> = bootstrap.flatMap { (host, port) ->
-        try { InetAddress.getAllByName(host).filterIsInstance<Inet4Address>().take(2).map { InetSocketAddress(it, port) } } catch (_: Exception) { emptyList() }
+        try { route?.dns(host).orEmpty().map { InetSocketAddress(it, port) }.filter(::publicOk).take(2) } catch (_: Exception) { emptyList() }
     }
 
     private fun sampleLoop(gen: Int) {
@@ -453,39 +499,49 @@ class CrawlEngine(
             meta = try { metadata(peer, target) } catch (_: Exception) { null }
             if (meta != null) break
         }
+        if (!live(gen)) return
         if (meta == null) { stats.failed.incrementAndGet(); return }
         val torrent = java.io.ByteArrayOutputStream(meta.size + 8).apply { write("d4:info".toByteArray(Charsets.US_ASCII)); write(meta); write('e'.code) }.toByteArray()
         val entry = try { TorrentImport.torrent(torrent) } catch (_: Exception) { null }
-        if (entry == null || entry.hash != job.hash) { stats.failed.incrementAndGet(); return }
+        if (entry == null || entry.hash != job.hash || entry.privateTorrent) { stats.failed.incrementAndGet(); return }
         val seeds = synchronized(found) { if (found.hasBloom) AvailabilityCheck.estimateSeeds(found.seedBloom) else -1 }
+        if (!live(gen)) return
         stats.fetched.incrementAndGet(); stats.lastFound = System.currentTimeMillis()
-        sink.found(entry.copy(files = entry.files.take(4_000), added = System.currentTimeMillis(), checked = System.currentTimeMillis(), crawled = true), peers.size, seeds)
+        sink.found(entry.copy(added = System.currentTimeMillis(), checked = System.currentTimeMillis(), crawled = true), peers.size, seeds)
     }
 
     private inner class Counting(input: InputStream) : FilterInputStream(input) {
-        override fun read(): Int { val r = super.read(); if (r >= 0) stats.bytesIn.incrementAndGet(); return r }
-        override fun read(b: ByteArray, off: Int, len: Int): Int { val n = super.read(b, off, len); if (n > 0) stats.bytesIn.addAndGet(n.toLong()); return n }
+        override fun skip(n: Long): Long {
+            val count = super.skip(n)
+            if (count > 0) incoming(count)
+            return count
+        }
+        override fun read(): Int { val r = super.read(); if (r >= 0) incoming(1); return r }
+        override fun read(b: ByteArray, off: Int, len: Int): Int { val n = super.read(b, off, len); if (n > 0) incoming(n.toLong()); return n }
     }
 
     /** BEP 9 metadata exchange with one peer. Returns the verified info dictionary or null. */
-    fun metadata(peer: InetSocketAddress, infoHash: ByteArray, deadlineMs: Long = 12_000): ByteArray? {
+    private fun metadata(peer: InetSocketAddress, infoHash: ByteArray, deadlineMs: Long = 12_000): ByteArray? {
         val deadline = System.currentTimeMillis() + deadlineMs
-        Socket().use { s ->
+        val current = route ?: return null
+        if (!publicOk(peer)) return null
+        val s = current.stream()
+        try {
             s.connect(peer, 4000); s.soTimeout = 5000; s.tcpNoDelay = true
             val out = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
             val input = DataInputStream(BufferedInputStream(Counting(s.getInputStream())))
             val reserved = ByteArray(8).also { it[5] = 0x10 }
             val peerId = ByteArray(20).also(random::nextBytes)
             out.writeByte(19); out.write("BitTorrent protocol".toByteArray(Charsets.US_ASCII)); out.write(reserved); out.write(infoHash); out.write(peerId)
-            fun message(id: Int, payload: ByteArray) { out.writeInt(payload.size + 1); out.writeByte(id); out.write(payload); stats.bytesOut.addAndGet(payload.size + 5L) }
+            fun message(id: Int, payload: ByteArray) { out.writeInt(payload.size + 1); out.writeByte(id); out.write(payload); outgoing(payload.size + 5L) }
             message(20, byteArrayOf(0) + Bencode.encode(mapOf("m" to mapOf("ut_metadata" to 1))))
-            out.flush(); stats.bytesOut.addAndGet(108)
+            out.flush(); outgoing(68)
             val hs = ByteArray(68); input.readFully(hs)
             if (hs[0].toInt() != 19 || String(hs, 1, 19, Charsets.US_ASCII) != "BitTorrent protocol") return null
             if (hs[25].toInt() and 0x10 == 0) return null
             if (!hs.copyOfRange(28, 48).contentEquals(infoHash)) return null
             var pieces: Array<ByteArray?>? = null; var size = 0; var received = 0
-            while (System.currentTimeMillis() < deadline) {
+            while (!current.revoked && System.currentTimeMillis() < deadline) {
                 val len = input.readInt()
                 if (len == 0) continue
                 require(len in 1..(2 * 1024 * 1024))
@@ -523,7 +579,7 @@ class CrawlEngine(
                     }
                 }
             }
-        }
+        } finally { current.release(s) }
         return null
     }
 }

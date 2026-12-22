@@ -81,21 +81,22 @@ public class ProTest {
         CrawlEngine e = new CrawlEngine(new CrawlEngine.Sink() { public boolean known(String h) { return false; } public void found(Entry en, int p, int s) { } }, false, List.of());
         e.setMaxNodes(250_000); eq(e.getMaxNodes(), 100_000);
 
-        // ---- clear-out order on real SQLite: dead (no seeds) first, oldest first; never favourites or imports
+        // ---- clear-out order on real SQLite: confirmed zero reports first, oldest first; never favourites or imports
         try (Connection c = DriverManager.getConnection("jdbc:sqlite::memory:")) {
             Statement st = c.createStatement();
             st.execute("CREATE TABLE entries (hash TEXT PRIMARY KEY, title TEXT NOT NULL, size INTEGER NOT NULL, files TEXT NOT NULL, category TEXT NOT NULL, added INTEGER NOT NULL, favourite INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL DEFAULT 0, peers INTEGER NOT NULL DEFAULT -1, seeds INTEGER NOT NULL DEFAULT -1, source INTEGER NOT NULL DEFAULT 0)");
             st.execute("CREATE INDEX entries_source ON entries(source, added)");
-            st.execute("CREATE INDEX IF NOT EXISTS entries_evict ON entries(source, favourite, (seeds>0), added)");
+            st.execute("CREATE INDEX IF NOT EXISTS entries_evict ON entries(source, favourite, (CASE WHEN seeds=0 AND peers=0 THEN 0 WHEN seeds<=0 AND peers<=0 THEN 1 ELSE 2 END), added)");
             PreparedStatement ins = c.prepareStatement("INSERT INTO entries(hash,title,size,files,category,added,favourite,seeds,source) VALUES (?,?,0,'','Other',?,?,?,?)");
             Object[][] rows = { // hash, added, favourite, seeds, source
                 {"alive-old", 1, 0, 40, 1}, {"dead-new", 9, 0, 0, 1}, {"unknown-mid", 5, 0, -1, 1}, {"dead-old", 2, 0, 0, 1},
                 {"fav-dead-oldest", 0, 1, 0, 1}, {"import-dead", 0, 0, 0, 0}, {"alive-new", 8, 0, 3, 1} };
             for (Object[] r : rows) { ins.setString(1, (String) r[0]); ins.setString(2, (String) r[0]); ins.setLong(3, ((Integer) r[1]).longValue()); ins.setInt(4, (Integer) r[2]); ins.setInt(5, (Integer) r[3]); ins.setInt(6, (Integer) r[4]); ins.execute(); }
-            String order = "SELECT hash FROM entries WHERE source=1 AND favourite=0 ORDER BY (seeds>0), added LIMIT ? OFFSET ?";
+            st.execute("UPDATE entries SET peers=0 WHERE seeds=0");
+            String order = "SELECT hash FROM entries WHERE source=1 AND favourite=0 ORDER BY (CASE WHEN seeds=0 AND peers=0 THEN 0 WHEN seeds<=0 AND peers<=0 THEN 1 ELSE 2 END), added LIMIT ? OFFSET ?";
             PreparedStatement q = c.prepareStatement(order); q.setInt(1, 10); q.setInt(2, 0);
             List<String> got = new ArrayList<>(); try (ResultSet rs = q.executeQuery()) { while (rs.next()) got.add(rs.getString(1)); }
-            eq(got, List.of("dead-old", "unknown-mid", "dead-new", "alive-old", "alive-new"));
+            eq(got, List.of("dead-old", "dead-new", "unknown-mid", "alive-old", "alive-new"));
             // the order comes straight from the index, so it stays fast at 500,000 entries
             StringBuilder plan = new StringBuilder();
             try (ResultSet rs = st.executeQuery("EXPLAIN QUERY PLAN " + order.replace("?", "10"))) { while (rs.next()) plan.append(rs.getString(4)).append('\n'); }

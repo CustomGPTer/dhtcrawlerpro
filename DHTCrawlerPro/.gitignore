@@ -6,3 +6,9 @@ build/
 local.properties
 *.iml
 .idea/
+
+signing/
+keystore.properties
+*.jks
+*.keystore
+*-keystore-passwords.txt

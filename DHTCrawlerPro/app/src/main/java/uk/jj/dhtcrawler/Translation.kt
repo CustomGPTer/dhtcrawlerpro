@@ -163,7 +163,7 @@ object TranslationWorker {
     private fun run(c: Context) {
         val db = Catalogue.get(c)
         // 1. Label new entries with their language (fast, no engine needed).
-        while (TranslationSettings.enabled(c)) {
+        while (CatalogueKey.isCurrent(db.session) && TranslationSettings.enabled(c)) {
             val rows = db.unlabelled(500); if (rows.isEmpty()) break
             db.setLanguages(rows.map { it.first to TitleScript.detect(it.second) })
         }
@@ -172,7 +172,7 @@ object TranslationWorker {
             if (!TranslationSettings.enabled(c)) break
             var handle = 0L
             try {
-                while (TranslationSettings.enabled(c) && TranslationPacks.installed(c, lang)) {
+                while (CatalogueKey.isCurrent(db.session) && TranslationSettings.enabled(c) && TranslationPacks.installed(c, lang)) {
                     if (paused(c)) { status = "Translation waits for Battery Saver to end or for charging."; return }
                     val rows = db.untranslated(lang, BATCH); if (rows.isEmpty()) break
                     if (handle == 0L) {
@@ -184,10 +184,11 @@ object TranslationWorker {
                     // A title the engine cannot handle is marked as done so it is not tried again and again.
                     val out = try { NativeTranslator.translate(handle, sources.map { it.toByteArray(Charsets.UTF_8) }.toTypedArray()).map { String(it, Charsets.UTF_8) } } catch (_: Exception) { List(rows.size) { "" } }
                     db.setTranslations(rows.indices.map { i -> rows[i].first to TitleScript.accept(sources[i], out.getOrElse(i) { "" }) })
+                    SearchAlerts.check(c)
                     translatedThisRun += rows.size
                     status = String.format(Locale.UK, "Translating %s titles · %,d done", TranslationPacks.pack(lang).label, translatedThisRun)
                 }
-            } finally { if (handle != 0L) NativeTranslator.free(handle) }
+            } finally { if (handle != 0L) NativeTranslator.free(handle); if (CatalogueKey.isCurrent(db.session)) SearchAlerts.check(c,true) }
         }
         status = ""
     }

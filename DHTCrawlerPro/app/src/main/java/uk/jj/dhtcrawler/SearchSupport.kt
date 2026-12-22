@@ -29,15 +29,40 @@ object FilterJson {
     }
 }
 
-data class Preset(val name: String, val filter: SearchFilter, val alert: Boolean = false, val since: Long = 0, val pending: Int = 0)
+data class Preset(val name:String, val filter:SearchFilter, val alert:Boolean=false, val since:Long=0, val pending:Int=0,
+                  val token:String=java.util.UUID.randomUUID().toString(), val floor:Long=-1)
 
 object Presets {
-    private fun prefs(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
-    @Synchronized fun read(c: Context): List<Preset> = try { val a = JSONArray(prefs(c).getString("presets", "[]"))
-        (0 until minOf(50, a.length())).mapNotNull { i -> val o = a.optJSONObject(i) ?: return@mapNotNull null; val n = o.optString("name").take(80); if (n.isBlank()) null else Preset(n, FilterJson.read(o), o.optBoolean("alert", false), o.optLong("since", 0), o.optInt("pending", 0)) }
-    } catch (_: Exception) { emptyList() }
-    @Synchronized fun write(c: Context, values: List<Preset>) { val a = JSONArray(); values.take(50).forEach { p -> a.put(FilterJson.write(p.filter).put("name", p.name).put("alert", p.alert).put("since", p.since).put("pending", p.pending)) }; prefs(c).edit().putString("presets", a.toString()).apply() }
-    @Synchronized fun update(c: Context, name: String, change: (Preset) -> Preset) = write(c, read(c).map { if (it.name == name) change(it) else it })
+    private fun parse(value:String):List<Preset>{
+        val a=JSONArray(value)
+        require(a.length()<=50)
+        return List(a.length()){i->
+            val o=a.getJSONObject(i)
+            val name=o.getString("name").take(80)
+            require(name.isNotBlank())
+            val token=o.optString("id").takeIf{it.matches(Regex("[0-9a-f-]{36}"))} ?:
+                java.util.UUID.nameUUIDFromBytes(("legacy:"+name).toByteArray()).toString()
+            Preset(name,FilterJson.read(o),o.optBoolean("alert"),o.optLong("since",0),o.optInt("pending",0).coerceAtLeast(0),token,o.optLong("floor",-1))
+        }
+    }
+    private fun encode(values:List<Preset>):String {
+        val a=JSONArray()
+        for(p in values.take(50))a.put(FilterJson.write(p.filter).put("name",p.name).put("alert",p.alert)
+            .put("since",p.since).put("pending",p.pending).put("id",p.token).put("floor",p.floor))
+        return a.toString()
+    }
+    fun rebase(value:String,floor:Long)=encode(parse(value).map{it.copy(floor=floor,token=java.util.UUID.randomUUID().toString(),since=System.currentTimeMillis())})
+    @Synchronized fun read(c:Context)=parse(SecureSearchPrefs.get(c,"presets","[]"))
+    @Synchronized fun write(c:Context,values:List<Preset>){
+        val retired=read(c).map{it.token}.toSet()-values.take(50).map{it.token}.toSet()
+        SecureSearchPrefs.put(c,"presets",encode(values))
+        if(retired.isNotEmpty()){
+            retired.forEach{SearchAlerts.cancel(c,it)}
+            val db=Catalogue.get(c)
+            Thread{runCatching{db.retireAlerts(retired)}}.start()
+        }
+    }
+    @Synchronized fun update(c:Context,name:String,change:(Preset)->Preset)=write(c,read(c).map{if(it.name==name)change(it) else it})
 }
 
 /** Builds the word index for catalogues from before 1.0.8, in the background, a batch at a time. */
@@ -49,33 +74,58 @@ object SearchIndexer {
         if (!running.compareAndSet(false, true)) return
         Thread {
             try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); var more = true; var n = 0
-                while (more) { more = try { db.indexStep() } catch (_: Exception) { Thread.sleep(5000); true }; if (++n % 4 == 0 || !more) listener?.invoke(); Thread.sleep(40) }
+                while (more && CatalogueKey.isCurrent(db.session)) { more = try { db.indexStep() } catch (_: Exception) { Thread.sleep(5000); true }; if (++n % 4 == 0 || !more) listener?.invoke(); Thread.sleep(40) }
             } catch (_: InterruptedException) { } finally { running.set(false) }
         }.apply { name = "search-index"; isDaemon = true }.start()
     }
 }
 
-/** Saved-search alerts: the crawler checks each alerting saved search for new finds, at most every few minutes. */
 object SearchAlerts {
     private const val CHANNEL = "alerts"
     const val EXTRA_PRESET = "uk.jj.dhtcrawlerpro.preset"
-    @Volatile private var lastCheck = 0L
-    fun terms(c: Context, key: String) = c.getSharedPreferences("settings", Context.MODE_PRIVATE).getString(key, "").orEmpty().lineSequence().map { it.trim().take(100) }.filter { it.isNotEmpty() }.distinct().take(30).toList()
-    fun check(c: Context, force: Boolean = false) {
-        val now = System.currentTimeMillis(); if (!force && now - lastCheck < 5 * 60_000L) return; lastCheck = now
-        val alerts = Presets.read(c).filter { it.alert }; if (alerts.isEmpty()) return
-        val db = try { Catalogue.get(c) } catch (_: Exception) { return }; val nm = c.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Saved-search alerts", NotificationManager.IMPORTANCE_DEFAULT).apply { description = "New crawler finds that match a saved search" })
-        for (p in alerts) {
-            val since = if (p.since > 0) p.since else now
-            val n = try { if (p.since > 0) db.countNew(p.filter, since, terms(c, "blocked"), terms(c, "allowed")) else 0 } catch (_: Exception) { continue }
-            Presets.update(c, p.name) { it.copy(since = now, pending = it.pending + n) }
-            if (n <= 0) continue
-            val total = p.pending + n
-            val open = PendingIntent.getActivity(c, p.name.hashCode(), Intent(c, MainActivity::class.java).putExtra(EXTRA_PRESET, p.name).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-            val text = String.format(Locale.UK, "%,d new %s for “%s”", total, if (total == 1) "match" else "matches", p.name)
-            try { nm.notify(1000 + (p.name.hashCode() and 0x3ff), Notification.Builder(c, CHANNEL).setSmallIcon(R.drawable.launcher_mono).setContentTitle("Saved search").setContentText(text).setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_RECOMMENDATION).build()) } catch (_: Exception) { }
-        }
+    private var lastCheck = 0L
+    fun terms(c:Context,key:String)=SecureSearchPrefs.get(c,key).lineSequence().map{it.trim().take(100)}.filter{it.isNotEmpty()}.distinct().take(30).toList()
+    fun cancel(c:Context,token:String){runCatching{c.getSystemService(NotificationManager::class.java).cancel(token,1)}}
+    fun dismissAll(c:Context){
+        val nm=c.getSystemService(NotificationManager::class.java)
+        runCatching{nm.activeNotifications.filter{it.notification.channelId==CHANNEL}.forEach{nm.cancel(it.tag,it.id)}}
     }
-    fun clear(c: Context, name: String) { Presets.update(c, name) { it.copy(pending = 0) }; try { c.getSystemService(NotificationManager::class.java).cancel(1000 + (name.hashCode() and 0x3ff)) } catch (_: Exception) { } }
+    @Synchronized fun check(c:Context,force:Boolean=false){
+        val now=android.os.SystemClock.elapsedRealtime()
+        if(!CatalogueKey.isOpen || !force && lastCheck!=0L && now-lastCheck<20_000L)return
+        lastCheck=now
+        try {
+            val db=Catalogue.get(c)
+            val alerts=Presets.read(c).filter{it.alert}
+            if(alerts.isEmpty())return
+            val blocked=terms(c,"blocked")
+            val allowed=terms(c,"allowed")
+            val nm=c.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel(CHANNEL,"Saved-search alerts",NotificationManager.IMPORTANCE_DEFAULT))
+            for(p in alerts){
+                if(!CatalogueKey.isCurrent(db.session))return
+                val (fresh,total)=db.collectAlerts(p,blocked,allowed)
+                if(fresh==0 && p.pending==total)continue
+                synchronized(Presets){
+                    if(!CatalogueKey.isCurrent(db.session))return
+                    val current=Presets.read(c).firstOrNull{it.token==p.token && it.alert}?:return@synchronized
+                    Presets.update(c,current.name){it.copy(pending=total)}
+                    if(total<=0)return@synchronized
+                    val i=Intent(c,MainActivity::class.java).setIdentifier(p.token).putExtra(EXTRA_PRESET,p.token)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    val open=PendingIntent.getActivity(c,0,i,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                    val notice=Notification.Builder(c,CHANNEL).setSmallIcon(R.drawable.launcher_mono)
+                        .setContentTitle("Saved search").setContentText("Open the app to view new matches.")
+                        .setVisibility(Notification.VISIBILITY_SECRET).setContentIntent(open).setAutoCancel(true)
+                        .setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_RECOMMENDATION).build()
+                    if(CatalogueKey.isCurrent(db.session))runCatching{nm.notify(p.token,1,notice)}
+                }
+            }
+        }catch(_:Exception){lastCheck=0L}
+    }
+    fun clear(c:Context,p:Preset)=synchronized(Presets){
+        Catalogue.get(c).acknowledge(p.token)
+        Presets.update(c,p.name){it.copy(pending=0)}
+        cancel(c,p.token)
+    }
 }

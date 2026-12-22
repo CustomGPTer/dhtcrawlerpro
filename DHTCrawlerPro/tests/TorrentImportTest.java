@@ -14,6 +14,10 @@ public class TorrentImportTest {
         Entry e = TorrentImport.INSTANCE.torrent(encoded);
         String expected = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(info.getBytes(StandardCharsets.UTF_8)));
         if (!expected.equals(e.getHash()) || !"demo.txt".equals(e.getTitle()) || e.getSize() != 5 || !"Books".equals(e.getCategory())) throw new AssertionError("Metadata mismatch");
+        String restricted = info.substring(0,info.length()-1)+"7:privatei1ee";
+        Entry r=TorrentImport.INSTANCE.torrent(("d4:info"+restricted+"e").getBytes(StandardCharsets.UTF_8));
+        if (!r.getPrivateTorrent() || !Magnets.INSTANCE.link(r,true).isEmpty() || e.getPrivateTorrent() || r.getFileCount()!=1)
+            throw new AssertionError("Private torrent restrictions or counts lost");
         reject("d4:infoi7ee");
         reject("d4:info" + info + "ex");
         reject("d4:info");

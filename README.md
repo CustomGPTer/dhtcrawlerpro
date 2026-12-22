@@ -20,7 +20,7 @@ DHT Crawler Pro is free and open source under the [GNU GPL version 3](LICENSE), 
 
 ### Build it yourself
 
-JDK 21 and the Android SDK (platform 35, build tools 37.0.0):
+JDK 17 or 21 and the Android SDK (platform 36, build tools 35.0.0):
 
 ```
 cd DHTCrawlerPro

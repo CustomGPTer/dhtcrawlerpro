@@ -137,7 +137,8 @@ public class CrawlEngineTest {
             check(a.getCrawled(), "crawled flag");
             check(a.getSize() == 900L * 1000 + (899L * 900 / 2), "total size");
             check(a.getFiles().startsWith("Folder Public Domain Collection/file-number-0"), "file list");
-            check(a.getFiles().length() <= 4_000, "file list is capped for crawled entries");
+            check(a.getFileCount() == 900, "full file count");
+            check(a.getFiles().contains("file-number-899-"), "last filename available for filters");
             check((Integer) found.get(hashA)[1] == 1, "peer count");
             check((Integer) found.get(hashA)[2] >= 1, "seed estimate from BFsd");
             check(sampler.seen.contains("sample_infohashes"), "BEP 51 sampling used");

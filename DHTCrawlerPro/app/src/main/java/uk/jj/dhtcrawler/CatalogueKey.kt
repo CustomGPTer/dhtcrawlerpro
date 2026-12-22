@@ -4,6 +4,8 @@
 package uk.jj.dhtcrawler
 
 import android.content.Context
+import android.content.Intent
+import android.app.NotificationManager
 import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -23,7 +25,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-/** Seals small secrets with a key that never leaves this phone's security chip. */
+/** Seals small secrets with a non-exportable Android Keystore key where available. */
 interface DeviceSeal {
     fun seal(data: ByteArray): ByteArray
     fun open(sealed: ByteArray): ByteArray
@@ -34,7 +36,7 @@ class AndroidSeal(private val alias: String) : DeviceSeal {
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private fun key(create: Boolean): SecretKey {
         (store().getKey(alias, null) as? SecretKey)?.let { return it }
-        check(create) { "The security chip's key for this catalogue is not available." }
+        check(create) { "The device key for this catalogue is not available." }
         fun spec(strongBox: Boolean) = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256)
             .setRandomizedEncryptionRequired(true).setIsStrongBoxBacked(strongBox).build()
@@ -43,7 +45,7 @@ class AndroidSeal(private val alias: String) : DeviceSeal {
     }
     override fun seal(data: ByteArray): ByteArray { val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key(true)) }; val iv = c.iv; require(iv.size == 12); return iv + c.doFinal(data) }
     override fun open(sealed: ByteArray): ByteArray { require(sealed.size > 28) { "Sealed key is damaged" }; val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, sealed.copyOfRange(0, 12))) }; return c.doFinal(sealed.copyOfRange(12, sealed.size)) }
-    override fun forget() { try { store().deleteEntry(alias) } catch (_: Exception) { } }
+    override fun forget() { val ks = store(); if (ks.containsAlias(alias)) ks.deleteEntry(alias); check(!ks.containsAlias(alias)) }
 }
 
 /**
@@ -101,7 +103,7 @@ class CatalogueGuard(private val file: File, private val elapsed: () -> Long, pr
  * The catalogue's encryption key (Pro).
  *
  * The database is always encrypted (SQLCipher, AES-256) with a random 256-bit key. That key is stored
- * in catalogue.key, sealed by a key held in this phone's security chip, so the database cannot be read
+ * in catalogue.key, sealed with Android Keystore, so the database cannot be read
  * on any other device. With the optional password switched on, the key is also wrapped with a key
  * derived from the password by Argon2id (64 MB, 3 passes), exactly as the Torus File Manager vault does,
  * and the catalogue cannot be opened until the password (or enrolled biometrics) is given.
@@ -112,7 +114,8 @@ class CatalogueGuard(private val file: File, private val elapsed: () -> Long, pr
  */
 object CatalogueKey {
     class Locked : IllegalStateException("The catalogue is locked.")
-    class KeyLost(cause: Throwable?) : IllegalStateException("This catalogue's key could not be read on this phone.", cause)
+    class KeyLost(cause: Throwable?) : IllegalStateException("The catalogue key or protected settings cannot be read right now. Retry before considering a reset.", cause)
+    class EraseFailed : IllegalStateException("The erase could not be verified. The catalogue is locked. Retry cleanup before creating a new one.")
     class WrongPassword(val waitMs: Long) : IllegalArgumentException(if (waitMs > 0) "Incorrect password. Too many wrong passwords: try again in ${CatalogueGuard.describe(waitMs)}." else "Incorrect password.")
     class NotEnoughMemory : IOException("Not enough free memory to check the password. Close other apps and try again.")
 
@@ -136,7 +139,27 @@ object CatalogueKey {
     fun guard(c: Context) = guardFactory(c)
     val isOpen get() = dek != null
 
-    private fun readFile(c: Context): ByteArray? { val f = file(c); if (!f.isFile) return null; val b = f.readBytes(); if (b.size < MAGIC.size + 1 + 29 || !b.copyOfRange(0, MAGIC.size).contentEquals(MAGIC)) throw KeyLost(null); return b }
+    private fun eraseMarker(c: Context) = File(c.filesDir, "catalogue-erasing")
+    private fun databaseFiles(c:Context):List<File> {
+        val db = c.getDatabasePath("catalogue.db")
+        return listOf("", "-wal", "-shm", "-journal").map { File(db.path + it) }
+    }
+    private fun readFile(c: Context): ByteArray? {
+        try {
+            if (erasing || eraseMarker(c).exists()) throw KeyLost(null)
+            val f = file(c)
+            if (!f.isFile) {
+                // A missing key is never permission to destroy data or make a replacement key.
+                if (f.exists() || databaseFiles(c).any { it.exists() } || SecureSearchPrefs.hasProtectedData(c)) throw KeyLost(null)
+                return null
+            }
+            if (f.length() !in 38L..4096L) throw KeyLost(null)
+            val b = f.readBytes()
+            if (b.size < MAGIC.size + 1 + 29 || !b.copyOfRange(0, MAGIC.size).contentEquals(MAGIC) ||
+                (mode(b) != PASSWORD && mode(b) != DEVICE)) throw KeyLost(null)
+            return b
+        } catch (e: KeyLost) { throw e } catch (e: Exception) { throw KeyLost(e) }
+    }
     private fun mode(b: ByteArray) = b[MAGIC.size]
     private fun body(b: ByteArray) = b.copyOfRange(MAGIC.size + 1, b.size)
     private fun write(c: Context, mode: Byte, sealed: ByteArray) {
@@ -144,26 +167,53 @@ object CatalogueKey {
         try { FileOutputStream(part).use { it.write(MAGIC + byteArrayOf(mode) + sealed); it.fd.sync() }; Files.move(part.toPath(), f.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) } finally { part.delete() }
     }
 
-    /** True when the optional password is switched on. */
-    fun passwordOn(c: Context): Boolean = try { readFile(c)?.let { mode(it) == PASSWORD } ?: false } catch (_: Exception) { false }
+    /** Access must fail closed if the key file cannot be read. */
+    fun passwordOn(c: Context): Boolean = try { readFile(c)?.let { mode(it) == PASSWORD } ?: false } catch (_: Exception) { true }
+    fun recoveryNeeded(c: Context): Boolean = try { readFile(c); false } catch (_: Exception) { true }
 
-    /**
-     * Returns a copy of the key, creating it for a new catalogue. Throws [Locked] while the password
-     * is on and has not been given, and [KeyLost] when this phone can no longer read the key.
-     */
+    // Never hold this object's monitor while asking the crawler to stop or a worker to finish.
+    // Long password operations are serialised separately. Session checks are deliberately lock-free.
+    private val credentials = Any()
+    @Volatile private var erasing = false
+    @Volatile var generation: Long = 0L
+        private set
+    @Volatile var uiLocked: Boolean = true
+        private set
+    fun isCurrent(session: Long): Boolean = !erasing && dek != null && generation == session
+    private var challenge: String? = null
+    private var ticket: String? = null
+    private const val TICKET = "uk.jj.dhtcrawlerpro.authenticated"
+
+    private fun openSession(c: Context, k: ByteArray, locked: Boolean) {
+        require(k.size == 32)
+        try {
+            SecureSearchPrefs.migrate(c, k)
+            dek?.fill(0)
+            dek = k.clone()
+            uiLocked = locked
+        } catch (e: Exception) { throw KeyLost(e) }
+        finally { k.fill(0) }
+    }
+
+    /** Creates a key only for an empty, new installation. Never removes an existing database. */
     @Synchronized fun ensure(c: Context): ByteArray {
+        if (erasing) throw Locked()
         dek?.let { return it.clone() }
         val b = readFile(c)
         if (b == null) {
-            // A new catalogue. A database left without its key could never be read, so start clean.
-            deleteDatabase(c)
             val k = ByteArray(32).also { random.nextBytes(it) }
-            write(c, DEVICE, seal.seal(k)); dek = k; return k.clone()
+            try {
+                write(c, DEVICE, seal.seal(k))
+                openSession(c, k, false)
+            } catch (e: Exception) { throw KeyLost(e) }
+            finally { k.fill(0) }
+        } else {
+            if (mode(b) == PASSWORD) throw Locked()
+            val k = try { seal.open(body(b)) } catch (e: Exception) { throw KeyLost(e) }
+            if (k.size != 32) { k.fill(0); throw KeyLost(null) }
+            openSession(c, k, false)
         }
-        if (mode(b) == PASSWORD) throw Locked()
-        val k = try { seal.open(body(b)) } catch (e: Exception) { throw KeyLost(e) }
-        if (k.size != 32) { k.fill(0); throw KeyLost(null) }
-        dek = k; return k.clone()
+        return keyForWrapping()
     }
     /** The database key in SQLCipher's raw-key form, so no slow passphrase step is needed. */
     fun sqlKey(c: Context): String { val k = ensure(c); try { return "x'" + k.joinToString("") { "%02x".format(it.toInt() and 255) } + "'" } finally { k.fill(0) } }
@@ -178,61 +228,163 @@ object CatalogueKey {
         try {
             guard.check()
             val portable = portable(c)
-            val k = try { unwrap(portable, password) } catch (e: NotEnoughMemory) { throw e } catch (e: KeyLost) { throw e } catch (e: Exception) {
-                if (guard.failed()) { erase(c); guard.resetAfterErase(); throw CatalogueGuard.Erased() }
+            val k = try { unwrap(portable, password) } catch (e: NotEnoughMemory) { throw e } catch (e: javax.crypto.BadPaddingException) {
+                if (guard.failed()) { erase(c); throw CatalogueGuard.Erased() }
                 throw WrongPassword(guard.remaining())
-            }
-            guard.succeeded(); return k
+            } catch (e: Exception) { throw KeyLost(e) } finally { portable.fill(0) }
+            try { guard.succeeded(); return k } catch (e: Exception) { k.fill(0); throw e }
         } finally { password.fill('\u0000') }
     }
-    /** Unlocks with the password. */
-    fun unlock(c: Context, password: CharArray) {
-        if (password.size < MIN_PASSWORD) { password.fill('\u0000'); guard(c).check(); throw IllegalArgumentException("Passwords have at least $MIN_PASSWORD characters.") }
-        val k = checkPassword(c, password)
-        synchronized(this) { dek?.fill(0); dek = k }
+    /** Each foreground unlock session can issue one ticket for the requesting activity.
+     * A database held open by a service is never itself evidence of fresh authentication.
+     */
+    @Synchronized fun beginUnlock(): String {
+        if (erasing) throw Locked()
+        uiLocked = true
+        ticket = null
+        return UUID.randomUUID().toString().also { challenge = it }
     }
-    /** Unlocks with a key that biometrics released. */
-    @Synchronized fun unlockWith(c: Context, k: ByteArray) {
-        try { require(k.size == 32); val probe = portable(c); require(probe.size == HEADER + 60); dek?.fill(0); dek = k.clone(); guard(c).succeeded() } finally { k.fill(0) }
+    @Synchronized fun cancelUnlock(c: Context, request: String) {
+        if (challenge != request) return
+        challenge = null
+        ticket = null
+        if (uiLocked && !CrawlerState.crawling) closeSession()
     }
-    /** Key for wrapping with biometrics; only while open. */
-    @Synchronized fun keyForWrapping(): ByteArray = dek?.clone() ?: throw Locked()
+    @Synchronized private fun issue(c:Context, request:String, k:ByteArray):Intent {
+        if (request != challenge || erasing || ticket != null) throw Locked()
+        openSession(c, k, true)
+        val nonce = UUID.randomUUID().toString()
+        ticket = nonce
+        return Intent().putExtra(TICKET, nonce)
+    }
+    @Synchronized fun consumeUnlock(data:Intent?):Boolean {
+        val expected = ticket ?: return false
+        if (data?.getStringExtra(TICKET) != expected || !isOpen || erasing) return false
+        challenge = null
+        ticket = null
+        uiLocked = false
+        return true
+    }
+    fun unlock(c: Context, password: CharArray, request:String): Intent = synchronized(credentials) {
+        try {
+            if (password.size < MIN_PASSWORD) { guard(c).check(); throw IllegalArgumentException("Passwords have at least $MIN_PASSWORD characters.") }
+            synchronized(this) { if (request != challenge || erasing || ticket != null) throw Locked() }
+            val k = checkPassword(c, password)
+            try { issue(c, request, k) } finally { k.fill(0) }
+        } finally { password.fill('\u0000') }
+    }
+    /** The biometric key is supplied only by a successful prompt for the current request. */
+    fun unlockWith(c: Context, k: ByteArray, request:String): Intent = synchronized(credentials) {
+        try {
+            require(k.size == 32)
+            val probe = portable(c)
+            try { require(probe.size == HEADER + 60) } finally { probe.fill(0) }
+            guard(c).succeeded()
+            issue(c, request, k)
+        } finally { k.fill(0) }
+    }
+    @Synchronized fun keyForWrapping(): ByteArray = if (erasing) throw Locked() else dek?.clone() ?: throw Locked()
 
-    /** Switches the password on (or changes it). The catalogue must be open. */
-    fun setPassword(c: Context, newPassword: CharArray) {
+    /** Password changes require the same unlocked session at both ends of the expensive work. */
+    private fun storePassword(c: Context, newPassword: CharArray, changing:Boolean) {
         try {
             require(newPassword.size >= MIN_PASSWORD) { "Use at least $MIN_PASSWORD characters" }
-            val k = keyForWrapping()
-            try { val blob = wrap(k, newPassword); synchronized(this) { write(c, PASSWORD, seal.seal(blob)) } } finally { k.fill(0) }
+            val session = generation
+            val k = synchronized(this) {
+                if (uiLocked || passwordOn(c) != changing) throw Locked()
+                keyForWrapping()
+            }
+            try {
+                val blob = wrap(k, newPassword)
+                synchronized(this) {
+                    if (uiLocked || !isCurrent(session)) throw Locked()
+                    write(c, PASSWORD, seal.seal(blob))
+                }
+            } finally { k.fill(0) }
             guard(c).succeeded()
         } finally { newPassword.fill('\u0000') }
     }
-    fun changePassword(c: Context, old: CharArray, newPassword: CharArray) {
-        try { require(newPassword.size >= MIN_PASSWORD) { "Use at least $MIN_PASSWORD characters" }; checkPassword(c, old).fill(0); setPassword(c, newPassword.copyOf()) } finally { old.fill('\u0000'); newPassword.fill('\u0000') }
+    fun setPassword(c:Context, newPassword:CharArray) = synchronized(credentials) { storePassword(c, newPassword, false) }
+    fun changePassword(c: Context, old: CharArray, newPassword: CharArray) = synchronized(credentials) {
+        try {
+            require(newPassword.size >= MIN_PASSWORD) { "Use at least $MIN_PASSWORD characters" }
+            if (uiLocked) throw Locked()
+            checkPassword(c, old).fill(0)
+            storePassword(c, newPassword, true)
+        } finally { old.fill('\u0000'); newPassword.fill('\u0000') }
     }
-    /** Switches the password off after checking it. The catalogue stays encrypted and tied to this phone. */
-    fun removePassword(c: Context, current: CharArray) {
+    fun removePassword(c: Context, current: CharArray) = synchronized(credentials) {
+        val session = generation
+        if (uiLocked) { current.fill('\u0000'); throw Locked() }
         val k = checkPassword(c, current)
-        try { synchronized(this) { write(c, DEVICE, seal.seal(k)); dek?.fill(0); dek = k.clone() } } finally { k.fill(0) }
-        CatalogueBiometrics.forget(c)
-    }
-    /** Forgets the key in memory when the password is on and the crawler is not using the catalogue. */
-    @Synchronized fun lock(c: Context, crawlerRunning: Boolean) {
-        if (!passwordOn(c) || crawlerRunning) return
-        Catalogue.closeShared(); dek?.fill(0); dek = null
+        try { synchronized(this) {
+            if (uiLocked || !isCurrent(session)) throw Locked()
+            write(c, DEVICE, seal.seal(k))
+            CatalogueBiometrics.forget(c)
+        } } finally { k.fill(0) }
     }
 
-    fun deleteDatabase(c: Context) {
-        val db = c.getDatabasePath("catalogue.db")
-        for (suffix in listOf("", "-wal", "-shm", "-journal")) File(db.path + suffix).delete()
+    /** Invalidate stale workers before the shared connection is released. */
+    private fun closeSession() {
+        if (dek == null) return
+        ++generation
+        dek?.fill(0)
+        dek = null
+        Catalogue.closeShared()
     }
-    /** Erases the catalogue, its key and saved searches. The next start makes a new, empty catalogue. */
-    @Synchronized fun erase(c: Context) {
-        try { onErase(c) } catch (_: Exception) { }
-        Catalogue.closeShared(); dek?.fill(0); dek = null
-        deleteDatabase(c); file(c).delete(); seal.forget(); CatalogueBiometrics.forget(c)
-        try { c.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().remove("presets").remove("history").commit() } catch (_: Exception) { }
+    @Synchronized fun lock(c: Context, crawlerRunning: Boolean) {
+        if (!passwordOn(c) || erasing) return
+        uiLocked = true
+        challenge = null
+        ticket = null
+        if (!crawlerRunning || !CrawlerState.crawling) closeSession()
     }
+    /** Called after the final flush. A newly started crawler keeps its own live session. */
+    @Synchronized fun crawlerStopped(c:Context, paused:Boolean = false) {
+        if (erasing || !uiLocked || !passwordOn(c)) return
+        if (CrawlerService.alive && (!paused || CrawlerState.crawling)) return
+        if (ticket == null) closeSession()
+    }
+    private fun deleteChecked(f: File) = !f.exists() || (f.delete() && !f.exists())
+
+    /** Destructive only after explicit reset confirmation or the opt-in wrong-password limit.
+     * A durable marker prevents a partially erased session from silently reopening after a crash.
+     */
+    fun erase(c: Context) = synchronized(credentials) {
+        val marker = eraseMarker(c)
+        synchronized(this) {
+            if (erasing) throw Locked()
+            try { FileOutputStream(marker).use { it.write(1); it.fd.sync() } }
+            catch (_: Exception) { throw EraseFailed() }
+            erasing = true
+            uiLocked = true
+            challenge = null
+            ticket = null
+            ++generation
+        }
+        try {
+            var ok = true
+            fun step(action: () -> Boolean) { try { if (!action()) ok = false } catch (_: Exception) { ok = false } }
+            step { CrawlerService.discardAndStop(c); true }
+            step { onErase(c); true }
+            step { synchronized(this) { closeSession() }; true }
+            step { Exporter.cleanup(c) }
+            step { SecureSearchPrefs.erase(c) }
+            step { c.getSystemService(NotificationManager::class.java).cancelAll(); true }
+            for (f in databaseFiles(c)) step { deleteChecked(f) }
+            step { deleteChecked(file(c)) }
+            step { seal.forget(); true }
+            step { CatalogueBiometrics.forget(c) }
+            step {
+                val parts = c.filesDir.listFiles() ?: throw IOException()
+                parts.filter { (it.name.startsWith("catalogue.key-") || it.name.startsWith("catalogue-guard-")) && it.name.endsWith(".partial") }
+                    .map { deleteChecked(it) }.all { it }
+            }
+            step { guard(c).resetAfterErase(); true }
+            if (!ok || !deleteChecked(marker)) throw EraseFailed()
+        } finally { synchronized(this) { erasing = false } }
+    }
+
 }
 
 /** Password wrapping of the catalogue key: Argon2id + AES-256-GCM, as the vault's identity. No Android code, so it is tested off the phone. */

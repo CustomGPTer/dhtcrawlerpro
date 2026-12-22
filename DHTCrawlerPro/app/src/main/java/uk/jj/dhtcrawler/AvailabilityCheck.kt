@@ -4,6 +4,9 @@
 package uk.jj.dhtcrawler
 
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.IOException
+import java.net.Socket
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -30,36 +33,43 @@ object AvailabilityCheck {
         return true
     }
 
-    fun lookup(hash: String, cancelled: AtomicBoolean): Result {
+    fun lookup(hash: String, cancelled: AtomicBoolean, route: DhtRoute): Result {
         require(hash.matches(Regex("[0-9a-fA-F]{40}"))) { "Invalid BitTorrent v1 infohash." }
+        check(!cancelled.get()) { "Check cancelled." }
+        route.verify()
         check(begin()) { "Please wait before starting another availability check." }
         try {
             val target = ByteArray(20) { hash.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
             val id = ByteArray(20).also(random::nextBytes)
             val pending = ArrayList<Node>()
             for (host in listOf("router.bittorrent.com", "dht.transmissionbt.com")) {
-                if (cancelled.get()) break
-                try { InetAddress.getAllByName(host).filter { publicV4(it) }.take(1).forEach { pending.add(Node(InetSocketAddress(it,6881),null)) } } catch (_: Exception) { }
+                if (cancelled.get() || route.revoked) break
+                try { route.dns(host).filter { publicV4(it) }.take(1).forEach { pending.add(Node(InetSocketAddress(it,6881),null)) } } catch (_: Exception) { }
             }
             val visited = HashSet<InetSocketAddress>()
             val bloom = ByteArray(256)
             var hasBloom = false; var peers = -1; var replies = 0
             val deadline = System.nanoTime() + 18_000_000_000L
-            DatagramSocket().use { socket ->
+            val socket = route.datagram()
+            try {
+                if (!socket.isBound) socket.bind(InetSocketAddress(0))
                 socket.soTimeout = 1100
-                repeat(maxRequests) {
-                    if (cancelled.get() || System.nanoTime() > deadline || pending.isEmpty()) return@use
+                for (attempt in 0 until maxRequests) {
+                    if (cancelled.get() || route.revoked || System.nanoTime() > deadline || pending.isEmpty()) break
                     pending.sortWith { a,b -> compareDistance(a.id,b.id,target) }
                     val node = pending.removeAt(0)
-                    if (!visited.add(node.address)) return@repeat
+                    if (!visited.add(node.address)) continue
                     val txn = ByteArray(4).also(random::nextBytes)
                     try {
+                        route.verify()
                         socket.connect(node.address)
                         val query = request(id,target,txn)
+                        route.verify()
+                        if (cancelled.get()) throw IOException("Check cancelled.")
                         socket.send(DatagramPacket(query,query.size))
                         val packet = DatagramPacket(ByteArray(4096),4096)
                         socket.receive(packet)
-                        val reply = parseResponse(packet.data.copyOf(packet.length),txn) ?: return@repeat
+                        val reply = parseResponse(packet.data.copyOf(packet.length),txn) ?: continue
                         replies++
                         val values = reply["values"] as? List<*>
                         if (values != null) peers = maxOf(peers, values.count { it is ByteArray && (it.size == 6 || it.size == 18) })
@@ -79,9 +89,11 @@ object AvailabilityCheck {
                         pending.sortWith { a,b -> compareDistance(a.id,b.id,target) }
                         while(pending.size>16) pending.removeAt(pending.lastIndex)
                     } catch (_: Exception) { /* Unknown is a valid outcome. */ }
-                    finally { socket.disconnect(); if (!cancelled.get()) Thread.sleep(500) }
+                    finally { if (!socket.isClosed) socket.disconnect(); if (!cancelled.get() && !route.revoked) Thread.sleep(500) }
                 }
-            }
+            } finally { route.release(socket) }
+            route.verify()
+            check(!cancelled.get()) { "Check cancelled." }
             return Result(replies,peers,if(hasBloom) estimateSeeds(bloom) else -1)
         } finally { busy.set(false) }
     }
@@ -140,5 +152,77 @@ object AvailabilityCheck {
         }
         private fun peek():Char{require(pos<data.size);return data[pos].toInt().toChar()}
         private fun bytes():ByteArray{val start=pos;while(peek()!=':'){require(peek() in '0'..'9'&&pos-start<5);pos++};val n=data.copyOfRange(start,pos).toString(Charsets.US_ASCII).toInt();pos++;require(n>=0&&n<=data.size-pos);val b=data.copyOfRange(pos,pos+n);pos+=n;return b}
+    }
+}
+
+/**
+ * One immutable route per lookup or engine generation. Register resources
+ * before binding. Revocation is terminal even when racing a new socket or DNS.
+ */
+abstract class DhtRoute : Closeable {
+    private val open = HashSet<Closeable>()
+    @Volatile var revoked = false
+        private set
+    protected abstract fun bind(socket: DatagramSocket)
+    protected abstract fun bind(socket: Socket)
+    protected abstract fun resolveHost(host: String): List<InetAddress>
+    protected abstract fun permitted(): Boolean
+    open fun account(bytes: Long) {}
+
+    fun verify() {
+        if (revoked || !permitted()) {
+            close()
+            throw IOException("Network changed or no longer allowed. Try again.")
+        }
+    }
+
+    protected fun <T : Closeable> register(resource: T): T {
+        synchronized(open) {
+            if (!revoked) { open.add(resource); return resource }
+        }
+        resource.close()
+        throw IOException("Network session ended.")
+    }
+    fun release(resource: Closeable) {
+        synchronized(open) { open.remove(resource) }
+        try { resource.close() } catch (_: Exception) {}
+    }
+    fun dns(host: String): List<InetAddress> {
+        verify()
+        val addresses = resolveHost(host)
+        verify()
+        return addresses
+    }
+    fun datagram(): DatagramSocket {
+        verify()
+        val socket = register(DatagramSocket(null))
+        try { bind(socket); verify(); return socket }
+        catch (e: Exception) { release(socket); throw e }
+    }
+    fun stream(): Socket {
+        verify()
+        val socket = register(Socket())
+        try { bind(socket); verify(); return socket }
+        catch (e: Exception) { release(socket); throw e }
+    }
+    override fun close() {
+        val pending = synchronized(open) {
+            if (revoked) return
+            revoked = true
+            open.toList().also { open.clear() }
+        }
+        pending.forEach { try { it.close() } catch (_: Exception) {} }
+    }
+}
+
+/** Mixed or unknown VPN underlays never qualify for Wi-Fi only. */
+data class DhtLink(val vpn: Boolean, val wifi: Boolean, val cellular: Boolean, val metered: Boolean, val ethernet: Boolean) {
+    val wifiOnly get() = wifi && !cellular && !ethernet
+    val mobileBudget get() = metered || cellular || (!wifi && !ethernet)
+    fun blocker(requireVpn: Boolean, allowMetered: Boolean, wifiRequired: Boolean): String? = when {
+        requireVpn && !vpn -> "Waiting for a VPN"
+        wifiRequired && !wifiOnly -> "Waiting for confirmed Wi-Fi"
+        metered && !allowMetered -> "Metered connections are disabled in Settings."
+        else -> null
     }
 }

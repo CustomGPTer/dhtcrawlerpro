@@ -11,9 +11,16 @@ import android.net.Uri
 import java.security.MessageDigest
 import java.util.Locale
 
-data class Entry @JvmOverloads constructor(val hash: String, val title: String, val size: Long = -1, val files: String = "", val category: String = "Other", val added: Long = System.currentTimeMillis(), val favourite: Boolean = false, val checked: Long = 0, val peers: Int = -1, val seeds: Int = -1, val crawled: Boolean = false, val titleEn: String = "", val opened: Boolean = false, val junk: Boolean = false, val gkey: String = "") {
+data class Entry @JvmOverloads constructor(val hash: String, val title: String, val size: Long = -1, val files: String = "", val category: String = "Other", val added: Long = System.currentTimeMillis(), val favourite: Boolean = false, val checked: Long = 0, val peers: Int = -1, val seeds: Int = -1, val crawled: Boolean = false, val titleEn: String = "", val opened: Boolean = false, val junk: Boolean = false, val gkey: String = "", val privateTorrent: Boolean = false, val totalFiles: Int = -1, val lastAttempt:Long = 0) {
     val groupKey get() = gkey.ifEmpty { GroupKey.of(title, category, hash) }
-    val fileCount get() = if (files.isBlank()) 0 else files.count { it == '\n' } + 1
+    val listedFiles get() = if (files.isBlank()) 0 else files.count { it == '\n' } + 1
+    val fileCount get() = if (totalFiles >= 0) totalFiles else listedFiles
+    val incomplete get() = fileCount > listedFiles || (totalFiles < 0 && files.length >= if (crawled) 4000 else 250000)
+    // The full list reaches the filters. Store whole filenames within a CursorWindow-safe preview.
+    fun withStorageLimit(): Entry {
+        if (files.length <= 250_000) return this
+        return copy(files=files.take(files.lastIndexOf('\n',250_000).coerceAtLeast(0)), totalFiles=fileCount)
+    }
 }
 
 /**
@@ -21,32 +28,42 @@ data class Entry @JvmOverloads constructor(val hash: String, val title: String, 
  * Built for 500,000+ entries: counts are kept in memory instead of re-counted, and the crawler's
  * clear-out uses its own index.
  */
-class Catalogue private constructor(context: Context, key: String) : SQLiteOpenHelper(context, "catalogue.db", key, null, 5, 0, null, null, true) {
+class Catalogue private constructor(context: Context, key: String) : SQLiteOpenHelper(context, "catalogue.db", key, null, 6, 0,
+    net.zetetic.database.DatabaseErrorHandler { _, _ ->
+        throw IllegalStateException("Unable to read the existing database. It has been preserved.")
+    }, null, true) {
+    val session = CatalogueKey.generation
+    private fun live() { if (!CatalogueKey.isCurrent(session)) throw CatalogueKey.Locked() }
+    override val readableDatabase: SQLiteDatabase @Synchronized get() { live(); return super.readableDatabase }
+    override val writableDatabase: SQLiteDatabase @Synchronized get() { live(); return super.writableDatabase }
     companion object {
         @Volatile private var shared: Catalogue? = null
         /** One helper per process so the activity and the crawler service share a single connection pool. */
-        fun get(context: Context): Catalogue {
-            shared?.let { return it }
-            // The key is fetched before taking this lock: CatalogueKey.lock/erase take their lock, then this one.
-            val key = CatalogueKey.sqlKey(context.applicationContext)
-            return synchronized(this) { shared ?: run { loadNative(); Catalogue(context.applicationContext, key).also { shared = it } } }
+        fun get(context: Context): Catalogue = synchronized(CatalogueKey) {
+            shared?.takeIf { CatalogueKey.isCurrent(it.session) } ?: run {
+                val key = CatalogueKey.sqlKey(context.applicationContext)
+                synchronized(this) {
+                    loadNative()
+                    Catalogue(context.applicationContext, key).also { shared = it }
+                }
+            }
         }
         /** Closes the database; the next [get] opens it again with the key (or throws while locked). */
         fun closeShared() = synchronized(this) { shared?.let { try { it.close() } catch (_: Exception) { } }; shared = null }
         @Volatile private var nativeLoaded = false
         private fun loadNative() { if (!nativeLoaded) { System.loadLibrary("sqlcipher"); nativeLoaded = true } }
         /** Columns for lists: file names are trimmed so a page of results stays small in memory. */
-        private const val LIST_COLS = "hash,title,size,substr(files,1,20000) AS files,category,added,favourite,checked,peers,seeds,source,title_en,opened,junk,gkey"
+        private const val LIST_COLS = "hash,title,size,substr(files,1,20000) AS files,category,added,favourite,checked,peers,seeds,source,title_en,opened,junk,gkey,is_private,CASE WHEN file_count<0 AND length(files)>20000 THEN 1+length(files)-length(replace(files,char(10),'')) ELSE file_count END AS file_count,last_attempt"
     }
     @Volatile private var ready: Boolean? = null
     override fun onConfigure(db: SQLiteDatabase) { try { db.rawQuery("PRAGMA cache_size=-16000", null).close() } catch (_: Exception) { } }
-    override fun onOpen(db: SQLiteDatabase) { try { db.execSQL("CREATE INDEX IF NOT EXISTS entries_evict ON entries(source, favourite, (seeds>0), added)") } catch (_: Exception) { } }
+
     // ---- counts kept in memory (a full COUNT(*) over 500,000 rows every refresh would be wasteful)
     @Volatile private var total = -1L
     @Volatile private var crawledTotal = -1L
     private fun adjust(all: Int, crawled: Int) { synchronized(this) { if (total >= 0) total += all; if (crawledTotal >= 0) crawledTotal += crawled } }
     private fun recount() { synchronized(this) { total = -1; crawledTotal = -1 } }
-    override fun onCreate(db: SQLiteDatabase) { db.execSQL("CREATE TABLE entries (hash TEXT PRIMARY KEY, title TEXT NOT NULL, size INTEGER NOT NULL, files TEXT NOT NULL, category TEXT NOT NULL, added INTEGER NOT NULL, favourite INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL DEFAULT 0, peers INTEGER NOT NULL DEFAULT -1, seeds INTEGER NOT NULL DEFAULT -1)"); db.execSQL("CREATE INDEX entries_added ON entries(added DESC)"); addSource(db); addTranslation(db); addSearch(db, 0) }
+    override fun onCreate(db: SQLiteDatabase) { db.execSQL("CREATE TABLE entries (hash TEXT PRIMARY KEY, title TEXT NOT NULL, size INTEGER NOT NULL, files TEXT NOT NULL, category TEXT NOT NULL, added INTEGER NOT NULL, favourite INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL DEFAULT 0, peers INTEGER NOT NULL DEFAULT -1, seeds INTEGER NOT NULL DEFAULT -1)"); db.execSQL("CREATE INDEX entries_added ON entries(added DESC)"); addSource(db); addTranslation(db); addSearch(db, 0); addPrivacy(db) }
     private fun addSource(db: SQLiteDatabase) { db.execSQL("ALTER TABLE entries ADD COLUMN source INTEGER NOT NULL DEFAULT 0"); db.execSQL("CREATE INDEX entries_source ON entries(source, added)") }
     /** lang: NULL until checked, "" for nothing to translate, else ru/zh/ja. title_en: NULL until translated, "" for no usable translation. */
     private fun addTranslation(db: SQLiteDatabase) { db.execSQL("ALTER TABLE entries ADD COLUMN lang TEXT"); db.execSQL("ALTER TABLE entries ADD COLUMN title_en TEXT"); db.execSQL("CREATE INDEX entries_lang ON entries(lang, title_en)") }
@@ -61,7 +78,30 @@ class Catalogue private constructor(context: Context, key: String) : SQLiteOpenH
         try { db.execSQL(SearchSchema.fts(true)) } catch (_: Exception) { db.execSQL(SearchSchema.fts(false)) }
         for (sql in SearchSchema.triggers) db.execSQL(sql)
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) { if(oldVersion<2){db.execSQL("ALTER TABLE entries ADD COLUMN checked INTEGER NOT NULL DEFAULT 0"); db.execSQL("ALTER TABLE entries ADD COLUMN peers INTEGER NOT NULL DEFAULT -1"); db.execSQL("ALTER TABLE entries ADD COLUMN seeds INTEGER NOT NULL DEFAULT -1")}; if(oldVersion<3) addSource(db); if(oldVersion<4) addTranslation(db); if(oldVersion<5) addSearch(db, db.rawQuery("SELECT IFNULL(MAX(rowid),0) FROM entries",null).use{it.moveToFirst();it.getLong(0)}) }
+    private fun addPrivacy(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE entries ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE entries ADD COLUMN file_count INTEGER NOT NULL DEFAULT -1")
+        db.execSQL("ALTER TABLE entries ADD COLUMN last_attempt INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE entries ADD COLUMN discovered INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE entries ADD COLUMN changed INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("INSERT INTO search_meta(k,v) VALUES ('changes',0)")
+        db.execSQL("CREATE INDEX entries_changed ON entries(changed) WHERE source=1")
+        db.execSQL("CREATE TABLE alert_seen(token TEXT NOT NULL, rid INTEGER NOT NULL, PRIMARY KEY(rid,token)) WITHOUT ROWID")
+        db.execSQL("CREATE TABLE alert_progress(token TEXT PRIMARY KEY, cursor INTEGER NOT NULL, pending INTEGER NOT NULL)")
+        db.execSQL("CREATE TRIGGER alert_delete BEFORE DELETE ON entries BEGIN DELETE FROM alert_seen WHERE rid=old.rowid; END")
+        db.execSQL("DROP INDEX IF EXISTS entries_evict")
+        db.execSQL("CREATE INDEX IF NOT EXISTS entries_evict ON entries(source,favourite,(CASE WHEN seeds=0 AND peers=0 THEN 0 WHEN seeds<=0 AND peers<=0 THEN 1 ELSE 2 END),added)")
+    }
+    private fun nextChange(db: SQLiteDatabase): Long {
+        db.execSQL("UPDATE search_meta SET v=v+1 WHERE k='changes'")
+        return meta(db,"changes")
+    }
+    fun changeCursor() = meta(readableDatabase,"changes")
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) { if(oldVersion<2){db.execSQL("ALTER TABLE entries ADD COLUMN checked INTEGER NOT NULL DEFAULT 0"); db.execSQL("ALTER TABLE entries ADD COLUMN peers INTEGER NOT NULL DEFAULT -1"); db.execSQL("ALTER TABLE entries ADD COLUMN seeds INTEGER NOT NULL DEFAULT -1")}; if(oldVersion<3) addSource(db); if(oldVersion<4) addTranslation(db); if(oldVersion<5) addSearch(db, db.rawQuery("SELECT IFNULL(MAX(rowid),0) FROM entries",null).use{it.moveToFirst();it.getLong(0)}); if(oldVersion<6) {
+            addPrivacy(db)
+            // Older releases discarded private flags. Quarantine unverified file imports.
+            db.execSQL("UPDATE entries SET is_private=1 WHERE source=0 AND files<>''")
+        } }
 
     // ---- background index build for catalogues from before 1.0.8
     private fun meta(db: SQLiteDatabase, k: String): Long = db.rawQuery("SELECT v FROM search_meta WHERE k=?", arrayOf(k)).use { if (it.moveToFirst()) it.getLong(0) else 0L }
@@ -89,15 +129,40 @@ class Catalogue private constructor(context: Context, key: String) : SQLiteOpenH
         } finally { db.endTransaction() }
     }
 
-    fun save(e: Entry) { val key = GroupKey.of(e.title, e.category, e.hash); val v = ContentValues().apply { put("hash",e.hash);put("title",e.title);put("size",e.size);put("files",e.files);put("category",e.category);put("added",e.added);put("gkey",key) }; if (writableDatabase.insertWithOnConflict("entries",null,v,SQLiteDatabase.CONFLICT_IGNORE) != -1L) adjust(1, 0); if (e.files.isNotEmpty()) { v.remove("added"); writableDatabase.update("entries",v,"hash=?",arrayOf(e.hash)) }; if (writableDatabase.update("entries",ContentValues().apply{put("source",0)},"hash=? AND source=1",arrayOf(e.hash)) > 0) adjust(0, -1) }
+    fun save(item: Entry) {
+        val e = item.withStorageLimit()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val v = ContentValues().apply {
+                put("hash", e.hash); put("title", e.title); put("size", e.size)
+                put("files", e.files); put("category", e.category); put("added", e.added)
+                put("gkey", GroupKey.of(e.title, e.category, e.hash))
+                put("is_private", if (e.privateTorrent) 1 else 0); put("file_count",e.totalFiles)
+            }
+            val exists = db.rawQuery("SELECT 1 FROM entries WHERE hash=?", arrayOf(e.hash)).use { it.moveToFirst() }
+            if (!exists) db.insertOrThrow("entries",null,v)
+            else {
+                if (e.files.isEmpty()) v.clear()
+                else {
+                    v.remove("added") // A new .torrent import proves its flag via the hash of the original info bytes.
+                    v.putNull("lang"); v.putNull("title_en")
+                }
+                if (e.privateTorrent) v.put("is_private",1)
+                v.put("source",0)
+                db.update("entries",v,"hash=?",arrayOf(e.hash))
+            }
+            live(); db.setTransactionSuccessful()
+        } finally { db.endTransaction(); recount() }
+    }
     fun known(hash:String):Boolean = readableDatabase.rawQuery("SELECT 1 FROM entries WHERE hash=? LIMIT 1",arrayOf(hash)).use{it.moveToFirst()}
     /** Saves crawler finds in one transaction. Existing entries are never overwritten. */
-    fun saveCrawled(found:List<Triple<Entry,Int,Int>>):Int { val db=writableDatabase;var added=0;db.beginTransaction();try{for((e,peers,seeds) in found){val v=ContentValues().apply{put("hash",e.hash);put("title",e.title);put("size",e.size);put("files",e.files);put("category",e.category);put("added",e.added);put("checked",e.checked);put("peers",peers);put("seeds",seeds);put("source",1);put("gkey",GroupKey.of(e.title,e.category,e.hash))};if(db.insertWithOnConflict("entries",null,v,SQLiteDatabase.CONFLICT_IGNORE)!=-1L)added++};db.setTransactionSuccessful()}finally{db.endTransaction()};adjust(added,added);return added }
+    fun saveCrawled(found:List<Triple<Entry,Int,Int>>):Int { val db=writableDatabase;var added=0;db.beginTransaction();try{val rev=nextChange(db);for((e,peers,seeds) in found){if(e.privateTorrent)continue;val v=ContentValues().apply{put("hash",e.hash);put("title",e.title);put("size",e.size);put("files",e.files);put("category",e.category);put("added",e.added);put("checked",e.checked);put("peers",peers);put("seeds",seeds);put("source",1);put("file_count",e.totalFiles);put("discovered",rev);put("changed",rev);put("gkey",GroupKey.of(e.title,e.category,e.hash))};if(db.insertWithOnConflict("entries",null,v,SQLiteDatabase.CONFLICT_IGNORE)!=-1L)added++ else check(known(e.hash)){"Unable to save crawler results."}};db.setTransactionSuccessful()}finally{db.endTransaction()};adjust(added,added);return added }
     // ---- translation (see TranslationWorker)
-    fun unlabelled(limit:Int):List<Pair<String,String>> = readableDatabase.rawQuery("SELECT hash,title FROM entries WHERE lang IS NULL LIMIT ?",arrayOf(limit.toString())).use{c->buildList{while(c.moveToNext())add(c.getString(0) to c.getString(1))}}
+    fun unlabelled(limit:Int):List<Pair<String,String>> = readableDatabase.rawQuery("SELECT hash,title FROM entries WHERE lang IS NULL AND title_en IS NULL LIMIT ?",arrayOf(limit.toString())).use{c->buildList{while(c.moveToNext())add(c.getString(0) to c.getString(1))}}
     fun setLanguages(rows:List<Pair<String,String>>){val db=writableDatabase;db.beginTransaction();try{for((hash,lang) in rows){db.update("entries",ContentValues().apply{put("lang",lang);if(lang.isEmpty())put("title_en","")},"hash=?",arrayOf(hash))};db.setTransactionSuccessful()}finally{db.endTransaction()}}
     fun untranslated(lang:String,limit:Int):List<Pair<String,String>> = readableDatabase.rawQuery("SELECT hash,title FROM entries WHERE lang=? AND title_en IS NULL ORDER BY added DESC LIMIT ?",arrayOf(lang,limit.toString())).use{c->buildList{while(c.moveToNext())add(c.getString(0) to c.getString(1))}}
-    fun setTranslations(rows:List<Pair<String,String>>){val db=writableDatabase;db.beginTransaction();try{for((hash,en) in rows)db.update("entries",ContentValues().apply{put("title_en",en)},"hash=?",arrayOf(hash));db.setTransactionSuccessful()}finally{db.endTransaction()}}
+    fun setTranslations(rows:List<Pair<String,String>>){val db=writableDatabase;db.beginTransaction();try{val rev=nextChange(db);for((hash,en) in rows)db.update("entries",ContentValues().apply{put("title_en",en);put("changed",rev)},"hash=?",arrayOf(hash));db.setTransactionSuccessful()}finally{db.endTransaction()}}
     /** Per language: (translated, waiting). */
     fun translationCounts():Map<String,Pair<Int,Int>> = readableDatabase.rawQuery("SELECT lang, SUM(CASE WHEN title_en IS NULL THEN 0 ELSE 1 END), SUM(CASE WHEN title_en IS NULL THEN 1 ELSE 0 END) FROM entries WHERE lang IN ('ru','zh','ja') GROUP BY lang",null).use{c->buildMap{while(c.moveToNext())put(c.getString(0),c.getInt(1) to c.getInt(2))}}
     fun unlabelledCount():Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM entries WHERE lang IS NULL",null).use{it.moveToFirst();it.getInt(0)}
@@ -109,60 +174,145 @@ class Catalogue private constructor(context: Context, key: String) : SQLiteOpenH
      * imports, or anything that matches one of your saved searches.
      */
     fun pruneCrawled(limit:Int, keep:List<SearchFilter> = emptyList(), blocked:List<String> = emptyList(), allowed:List<String> = emptyList()):Int {
-        var over = crawledCount() - limit; if (over <= 0) return 0
-        val db = writableDatabase; var removed = 0; var skip = 0; var rounds = 0
-        while (over > 0 && rounds++ < 20) {
-            val want = over + 50
-            val candidates = db.rawQuery("SELECT hash FROM entries WHERE source=1 AND favourite=0 ORDER BY (seeds>0), added LIMIT ? OFFSET ?", arrayOf(want.toString(), skip.toString())).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
-            if (candidates.isEmpty()) break
-            val kept = HashSet<String>()
-            if (keep.isNotEmpty()) for (chunk in candidates.chunked(400)) for (f in keep) { try { val b = built(f, blocked, allowed); db.rawQuery("SELECT hash FROM entries WHERE hash IN (${chunk.joinToString(","){"?"}}) AND (${b.where})", (chunk + b.args).toTypedArray()).use { c -> while (c.moveToNext()) kept.add(c.getString(0)) } } catch (_: Exception) { } }
-            val drop = candidates.filter { it !in kept }.take(over)
-            skip += candidates.size - drop.size
-            if (drop.isNotEmpty()) { db.beginTransaction(); try { for (chunk in drop.chunked(400)) removed += db.delete("entries", "hash IN (${chunk.joinToString(","){"?"}})", chunk.toTypedArray()); db.setTransactionSuccessful() } finally { db.endTransaction() } }
-            over -= drop.size
-            if (candidates.size < want) break
-        }
-        adjust(-removed, -removed)
-        // Safety net: saved searches must never let the catalogue grow without limit. If they still keep it
-        // more than 10% over, the oldest of the rest go regardless (favourites and imports are still kept).
-        val excess = crawledCount() - limit - limit / 10
-        if (excess > 0) { val n = db.delete("entries", "hash IN (SELECT hash FROM entries WHERE source=1 AND favourite=0 ORDER BY (seeds>0), added LIMIT ?)", arrayOf(excess.toString())); adjust(-n, -n); removed += n }
+        if(crawledCount() <= limit) return 0
+        val db=writableDatabase
+        var removed=0
+        // Read and recheck protections in the same write transaction. Any failed query rolls back.
+        db.beginTransaction()
+        try {
+            var over=db.rawQuery("SELECT COUNT(*) FROM entries WHERE source=1",null).use { it.moveToFirst();it.getInt(0) }-limit
+            var skip=0
+            val order="(CASE WHEN seeds=0 AND peers=0 THEN 0 WHEN seeds<=0 AND peers<=0 THEN 1 ELSE 2 END),added"
+            val candidatesSql="SELECT hash FROM entries WHERE source=1 AND favourite=0 ORDER BY $order LIMIT ? OFFSET ?"
+            val filters=keep.map{ built(it,blocked,allowed) }
+            while(over>0 && skip<limit+over) {
+                live()
+                val want=minOf(400, over+50)
+                val batch=db.rawQuery(candidatesSql,arrayOf(want.toString(),skip.toString())).use { c -> buildList { while(c.moveToNext())add(c.getString(0)) } }
+                if(batch.isEmpty())break
+                val kept=HashSet<String>()
+                val marks=batch.joinToString(","){"?"}
+                for (f in filters) {
+                    db.rawQuery("SELECT hash FROM entries WHERE hash IN ($marks) AND (${f.where})",(batch+f.args).toTypedArray()).use { c -> while(c.moveToNext())kept.add(c.getString(0)) }
+                }
+                val drop=batch.filterNot(kept::contains).take(over)
+                val n=if(drop.isEmpty())0 else db.delete("entries","source=1 AND favourite=0 AND hash IN (${drop.joinToString(","){"?"}})",drop.toTypedArray())
+                removed+=n; over-=n; skip+=batch.size-n
+                if(batch.size<want)break
+            }
+            // The advertised 10% overflow exception only applies after all filters succeeded.
+            val excess=over-limit/10
+            if(excess>0) removed+=db.delete("entries","source=1 AND favourite=0 AND hash IN (SELECT hash FROM entries WHERE source=1 AND favourite=0 ORDER BY $order LIMIT ?)",arrayOf(excess.toString()))
+            live(); db.setTransactionSuccessful()
+        } finally { db.endTransaction(); recount() }
         return removed
     }
     fun clearCrawled():Int { val n = writableDatabase.delete("entries","source=1 AND favourite=0",null); recount(); return n }
     fun count(): Int { total.let { if (it >= 0) return it.toInt() }; val n = readableDatabase.rawQuery("SELECT COUNT(*) FROM entries",null).use { it.moveToFirst(); it.getLong(0) }; synchronized(this){ total = n }; return n.toInt() }
     fun favouriteCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM entries WHERE favourite=1",null).use { it.moveToFirst(); it.getInt(0) }
-    fun databaseBytes():Long {val file=java.io.File(readableDatabase.path);return file.length()+java.io.File(file.path+"-wal").length()}
+    fun databaseBytes():Long {val file=java.io.File(readableDatabase.path ?: return 0L);return file.length()+java.io.File(file.path+"-wal").length()}
     fun quickCheck():String = readableDatabase.rawQuery("PRAGMA quick_check(1)",null).use{if(it.moveToFirst())it.getString(0) else "No result"}
     fun clearStaleReports():Int = writableDatabase.update("entries",ContentValues().apply{put("checked",0L);put("peers",-1);put("seeds",-1)},"checked>0 AND checked<?",arrayOf((System.currentTimeMillis()-86_400_000L).toString()))
     fun favourite(hash:String, value:Boolean) { writableDatabase.update("entries",ContentValues().apply { put("favourite",if(value) 1 else 0) },"hash=?",arrayOf(hash)) }
     fun markOpened(hash:String) { writableDatabase.update("entries",ContentValues().apply { put("opened",1) },"hash=? AND opened=0",arrayOf(hash)) }
     fun setJunk(hash:String, value:Boolean) { writableDatabase.update("entries",ContentValues().apply { put("junk",if(value) 1 else 0) },"hash=?",arrayOf(hash)) }
     fun delete(hash:String) { writableDatabase.delete("entries","hash=?",arrayOf(hash)); recount() }
-    fun clear() { writableDatabase.delete("entries",null,null); recount() }
-    fun recordAvailability(hash:String, peers:Int, seeds:Int) { writableDatabase.update("entries",ContentValues().apply { put("checked",System.currentTimeMillis()); put("peers",peers); put("seeds",seeds) },"hash=?",arrayOf(hash)) }
+    fun clear() {
+        val db=writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("entries",null,null)
+            db.delete("alert_progress",null,null)
+            db.delete("alert_seen",null,null)
+            live(); db.setTransactionSuccessful()
+        } finally { db.endTransaction(); recount() }
+    }
+    fun recordAvailability(hash:String, result: AvailabilityCheck.Result) {
+        val now=System.currentTimeMillis()
+        val v=ContentValues().apply{
+            put("last_attempt",now)
+            if (result.replies>0 && (result.peers>=0 || result.seeds>=0)) {
+                put("checked",now);put("peers",result.peers);put("seeds",result.seeds)
+            }
+        }
+        writableDatabase.update("entries",v,"hash=? AND is_private=0",arrayOf(hash))
+    }
     private fun entry(c:android.database.Cursor):Entry {
         fun i(n:String)=c.getColumnIndex(n)
         fun str(n:String)=i(n).let{if(it>=0&&!c.isNull(it))c.getString(it) else ""}
         fun int(n:String,d:Int)=i(n).let{if(it>=0&&!c.isNull(it))c.getInt(it) else d}
         fun long(n:String,d:Long)=i(n).let{if(it>=0&&!c.isNull(it))c.getLong(it) else d}
-        return Entry(str("hash"),str("title"),long("size",-1),str("files"),str("category").ifEmpty{"Other"},long("added",0),int("favourite",0)!=0,long("checked",0),int("peers",-1),int("seeds",-1),int("source",0)==1,str("title_en"),int("opened",0)!=0,int("junk",0)!=0,str("gkey"))
+        return Entry(str("hash"),str("title"),long("size",-1),str("files"),str("category").ifEmpty{"Other"},long("added",0),int("favourite",0)!=0,long("checked",0),int("peers",-1),int("seeds",-1),int("source",0)==1,str("title_en"),int("opened",0)!=0,int("junk",0)!=0,str("gkey"),int("is_private",0)==1,int("file_count",-1),long("last_attempt",0))
     }
     fun get(hash:String):Entry? = readableDatabase.rawQuery("SELECT * FROM entries WHERE hash=?",arrayOf(hash)).use{if(it.moveToFirst())entry(it) else null}
     fun forEachEntry(visit:(Entry)->Unit) { readableDatabase.query("entries",null,null,null,null,null,"hash ASC").use{c->while(c.moveToNext())visit(entry(c))} }
-    fun snapshot():List<Entry> { val entries=ArrayList<Entry>();var bytes=0L;forEachEntry{e->bytes+=256L+e.title.toByteArray(Charsets.UTF_8).size+e.files.toByteArray(Charsets.UTF_8).size;require(bytes<=BackupCodec.MAX_PLAIN-1_048_576L&&entries.size<50_000){"Catalogue is too large for one encrypted backup. Use Export › Database backup instead."};entries.add(e)};return entries }
-    fun restore(entries:List<Entry>,cancelled:()->Boolean):Int { val db=writableDatabase;var added=0;db.beginTransaction();try{for(e in entries){if(cancelled())throw java.util.concurrent.CancellationException();if(insertRestored(db,e,e.crawled))added++};if(cancelled())throw java.util.concurrent.CancellationException();db.setTransactionSuccessful();return added}finally{db.endTransaction();recount()} }
-    private fun insertRestored(db:SQLiteDatabase,e:Entry,crawled:Boolean):Boolean { val v=ContentValues().apply{put("hash",e.hash);put("title",e.title);put("size",e.size);put("files",e.files);put("category",e.category);put("added",e.added);put("favourite",if(e.favourite)1 else 0);put("checked",e.checked);put("peers",e.peers);put("seeds",e.seeds);put("source",if(crawled)1 else 0);put("opened",if(e.opened)1 else 0);put("junk",if(e.junk)1 else 0);put("gkey",GroupKey.of(e.title,e.category,e.hash));if(e.titleEn.isNotEmpty())put("title_en",e.titleEn)};return db.insertWithOnConflict("entries",null,v,SQLiteDatabase.CONFLICT_IGNORE)!=-1L }
-    /** Merges a batch from a database backup; existing entries are kept unchanged. */
-    fun importBatch(entries:List<Entry>):Int { val db=writableDatabase;var added=0;db.beginTransaction();try{for(e in entries)if(insertRestored(db,e,e.crawled))added++;db.setTransactionSuccessful()}finally{db.endTransaction();recount()};return added }
-
+    /** A stream commits only when the final authentication record and expected digest have passed. */
+    fun restoreStreaming(cancelled:()->Boolean, each:((Entry)->Unit)->Unit):Int {
+        val db=writableDatabase
+        var added=0
+        db.beginTransaction()
+        try {
+            each { item ->
+                live()
+                if(cancelled())throw java.util.concurrent.CancellationException()
+                val e=item.withStorageLimit()
+                if(insertRestored(db,e,e.crawled)) added++
+                else if(!known(e.hash)) error("Unable to restore the catalogue. Check free storage.")
+                else if(e.privateTorrent) db.execSQL("UPDATE entries SET is_private=1,source=0 WHERE hash=?",arrayOf<Any>(e.hash))
+            }
+            live()
+            if(cancelled())throw java.util.concurrent.CancellationException()
+            db.setTransactionSuccessful()
+        } finally {db.endTransaction();recount()}
+        return added
+    }
+    private fun insertRestored(db:SQLiteDatabase,e:Entry,crawled:Boolean):Boolean { val v=ContentValues().apply{put("hash",e.hash);put("title",e.title);put("size",e.size);put("files",e.files);put("category",e.category);put("added",e.added);put("favourite",if(e.favourite)1 else 0);put("checked",e.checked);put("peers",e.peers);put("seeds",e.seeds);put("source",if(crawled&&!e.privateTorrent)1 else 0);put("discovered",-1);put("changed",-1);put("is_private",if(e.privateTorrent)1 else 0);put("file_count",e.totalFiles);put("last_attempt",e.lastAttempt);put("opened",if(e.opened)1 else 0);put("junk",if(e.junk)1 else 0);put("gkey",GroupKey.of(e.title,e.category,e.hash));if(e.titleEn.isNotEmpty()){put("title_en",e.titleEn);put("lang",TitleScript.detect(e.title))}};return db.insertWithOnConflict("entries",null,v,SQLiteDatabase.CONFLICT_IGNORE)!=-1L }
     // ---- search
     private fun built(f:SearchFilter,blocked:List<String>,allowed:List<String>,addedAfter:Long=0,gkey:String?=null)=SearchSql.build(f,ftsReady(),System.currentTimeMillis(),blocked,allowed,addedAfter,gkey)
     fun search(f:SearchFilter,limit:Int,offset:Int,blocked:List<String> = emptyList(),allowed:List<String> = emptyList()):List<Entry> { val b=built(f,blocked,allowed);return readableDatabase.rawQuery("SELECT $LIST_COLS FROM entries WHERE ${b.where} ORDER BY ${b.order} LIMIT ? OFFSET ?",(b.args+b.orderArgs+limit.toString()+offset.toString()).toTypedArray()).use{c->buildList{while(c.moveToNext())add(entry(c))}} }
     /** (results, distinct version groups). */
     fun countMatches(f:SearchFilter,blocked:List<String> = emptyList(),allowed:List<String> = emptyList()):Pair<Int,Int> { val b=built(f,blocked,allowed);return readableDatabase.rawQuery("SELECT COUNT(*),COUNT(DISTINCT IFNULL(gkey,'#'||hash)) FROM entries WHERE ${b.where}",b.args.toTypedArray()).use{it.moveToFirst();it.getInt(0) to it.getInt(1)} }
-    fun countNew(f:SearchFilter,after:Long,blocked:List<String> = emptyList(),allowed:List<String> = emptyList()):Int { val b=built(f,blocked,allowed,addedAfter=after);return readableDatabase.rawQuery("SELECT COUNT(*) FROM entries WHERE ${b.where}",b.args.toTypedArray()).use{it.moveToFirst();it.getInt(0)} }
+    /** Each alert has its own durable high water mark. A later translation may produce
+     * a first match, never a second notification for an already matched entry. */
+    fun collectAlerts(p:Preset,blocked:List<String>,allowed:List<String>):Pair<Int,Int> {
+        val db=writableDatabase
+        val b=built(p.filter,blocked,allowed)
+        db.beginTransaction()
+        try {
+            val top=meta(db,"changes")
+            val (cursor,old)=db.rawQuery("SELECT cursor,pending FROM alert_progress WHERE token=?",arrayOf(p.token)).use {
+                if(it.moveToFirst()) it.getLong(0) to it.getInt(1) else p.floor to p.pending
+            }
+            var fresh=0
+            if(top>cursor){
+                val sql="""INSERT OR IGNORE INTO alert_seen(token,rid)
+                    SELECT ?,rowid FROM entries WHERE source=1 AND is_private=0
+                    AND changed>? AND changed<=? AND discovered>=0
+                    AND (discovered>? OR (discovered=0 AND added>?)) AND (${b.where})"""
+                db.execSQL(sql,arrayOf<Any>(p.token,cursor,top,p.floor.coerceAtLeast(0),p.since,*b.args.toTypedArray()))
+                fresh=db.rawQuery("SELECT changes()",null).use{it.moveToFirst();it.getInt(0)}
+                db.execSQL("INSERT OR REPLACE INTO alert_progress(token,cursor,pending) VALUES (?,?,?)",arrayOf<Any>(p.token,top,old+fresh))
+            }
+            live()
+            db.setTransactionSuccessful()
+            return fresh to old+fresh
+        } finally { db.endTransaction() }
+    }
+    fun acknowledge(token:String){
+        writableDatabase.execSQL("UPDATE alert_progress SET pending=0 WHERE token=?",arrayOf<Any>(token))
+    }
+    fun retireAlerts(tokens:Set<String>){
+        if(tokens.isEmpty())return
+        val db=writableDatabase
+        val args=tokens.toTypedArray()
+        val marks=tokens.joinToString(","){"?"}
+        db.beginTransaction()
+        try {
+            db.delete("alert_seen","token IN ($marks)",args)
+            db.delete("alert_progress","token IN ($marks)",args)
+            db.setTransactionSuccessful()
+        }finally{db.endTransaction()}
+    }
     fun versionCounts(f:SearchFilter,keys:Collection<String>,blocked:List<String> = emptyList(),allowed:List<String> = emptyList()):Map<String,Int> { val real=keys.filter{!it.startsWith("#")}.distinct().take(200);if(real.isEmpty())return emptyMap();val b=built(f,blocked,allowed);return readableDatabase.rawQuery("SELECT gkey,COUNT(*) FROM entries WHERE ${b.where} AND gkey IN (${real.joinToString(","){"?"}}) GROUP BY gkey",(b.args+real).toTypedArray()).use{c->buildMap{while(c.moveToNext())put(c.getString(0),c.getInt(1))}} }
     fun versions(f:SearchFilter,gkey:String,blocked:List<String> = emptyList(),allowed:List<String> = emptyList()):List<Entry> { val b=built(f.copy(sort="Most seeds"),blocked,allowed,gkey=gkey);return readableDatabase.rawQuery("SELECT $LIST_COLS FROM entries WHERE ${b.where} ORDER BY ${b.order} LIMIT 200",(b.args+b.orderArgs).toTypedArray()).use{c->buildList{while(c.moveToNext())add(entry(c))}} }
     /** Streams every match with full file lists, for exports. */
@@ -193,12 +343,17 @@ object TorrentImport {
         val hash=MessageDigest.getInstance("SHA-1").digest(bytes.copyOfRange(info.start,info.end)).joinToString(""){"%02x".format(it.toInt() and 255)}
         val name=(info.fields["name.utf-8"]?:info.fields["name"]).asText().take(500).ifBlank{hash}
         val list=info.fields["files"] as? Arr;require(list==null||list.values.isNotEmpty()){ "Missing file entries." };var total=0L;val names=mutableListOf<String>()
-        if(list!=null) { for (item in list.values) { val file=item as? Obj ?: error("Invalid file entry."); val length=(file.fields["length"] as? Num)?.value ?: error("Missing file length.");require(length>=0);total=Math.addExact(total,length);val path=(file.fields["path.utf-8"]?:file.fields["path"]) as? Arr; if(names.size<5000) names+=path?.values?.joinToString("/"){it.asText().take(300)}?:"Unnamed" } }
+        if(list!=null) { for (item in list.values) { val file=item as? Obj ?: error("Invalid file entry."); val length=(file.fields["length"] as? Num)?.value ?: error("Missing file length.");require(length>=0);total=Math.addExact(total,length);val path=(file.fields["path.utf-8"]?:file.fields["path"]) as? Arr; names+=path?.values?.joinToString("/"){it.asText().replace('\n',' ').replace('\r',' ')}?.ifBlank{"Unnamed"}?:"Unnamed" } }
         else { total=(info.fields["length"] as? Num)?.value?:error("Missing file length.");require(total>=0);names+=name }
         val expectedPieces=if(total==0L)0L else (total-1)/pieceLength+1
         require(pieces.size/20L==expectedPieces){"Piece count does not match the torrent length."}
-        val fileText=names.joinToString("\n").take(250_000)
-        return Entry(hash,name,total,fileText,category(name+" "+fileText.replace('\n',' ')))
+        val fileText=names.joinToString("\n")
+        val restricted = when(val flag=info.fields["private"]) {
+            null -> false
+            is Num -> flag.value!=0L
+            else -> true
+        }
+        return Entry(hash,name,total,fileText,category(name+" "+fileText.replace('\n',' ')), privateTorrent=restricted,totalFiles=names.size)
     }
     private sealed interface Node
     private data class Obj(val fields:Map<String,Node>,val start:Int,val end:Int):Node

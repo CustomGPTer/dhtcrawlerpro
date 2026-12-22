@@ -65,7 +65,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:10px 16px 30p
 <script>/*__SQLJS__*/</script>
 <script>
 "use strict";
-// Row: [clean, original, hash, size, category, files, seeds, peers, added, checked, favourite, crawled, titleEn]
+// Row: [clean, original, hash, size, category, files, seeds, peers, added, checked, favourite, crawled, titleEn, fileCount, private, partial, hasFiles]
 const meta = JSON.parse(document.getElementById("meta").textContent);
 let rows = JSON.parse(document.getElementById("data").textContent);
 let sqlDb = null, shown = 0, matches = [];
@@ -74,12 +74,12 @@ const labels = {Books: "Ebooks", Applications: "Software"};
 const trackers = meta.trackers || [];
 function fmtSize(n){ if(n < 0) return "Size unknown"; if(n < 1024) return n + " B"; const u=["KB","MB","GB","TB","PB"]; let x=n/1024,i=0; while(x>=1024&&i<u.length-1){x/=1024;i++} return x.toFixed(1)+" "+u[i]; }
 function fmtDate(ms){ if(!ms) return ""; const d=new Date(ms); return d.toLocaleDateString("en-GB"); }
-function magnet(r){ return "magnet:?xt=urn:btih:"+r[2]+"&dn="+encodeURIComponent(r[1])+(r[3]>=0?"&xl="+r[3]:"")+trackers.map(t=>"&tr="+encodeURIComponent(t)).join(""); }
+function magnet(r){ if(r[14]) return ''; return "magnet:?xt=urn:btih:"+r[2]+"&dn="+encodeURIComponent(r[1])+(r[3]>=0?"&xl="+r[3]:"")+trackers.map(t=>"&tr="+encodeURIComponent(t)).join(""); }
 function toast(s){ const t=$("toast"); t.textContent=s; t.style.display="block"; clearTimeout(toast.h); toast.h=setTimeout(()=>t.style.display="none",1600); }
 function copy(text, what){
   const done=()=>toast(what+" copied");
   if(navigator.clipboard && window.isSecureContext){ navigator.clipboard.writeText(text).then(done,()=>fallback()); } else fallback();
-  function fallback(){ const a=document.createElement("textarea"); a.value=text; a.style.position="fixed"; a.style.opacity="0"; document.body.appendChild(a); a.select(); try{document.execCommand("copy"); done();}catch(e){prompt("Copy this:",text)} a.remove(); }
+  function fallback(){ const a=document.createElement("textarea"); a.value=text; a.style.position="fixed"; a.style.opacity="0"; document.body.appendChild(a); a.select(); try{if(document.execCommand("copy")) done(); else prompt("Copy this:",text);}catch(e){prompt("Copy this:",text)} a.remove(); }
 }
 const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 function esc(s){ return s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"); }
@@ -100,17 +100,54 @@ function hit(t,r){
   return t.re.test(r[1])||t.re.test(r[0])||(r[12]&&t.re.test(r[12]))||t.re.test(r[5]);
 }
 function titleHits(terms,r){ let n=0; for(const t of terms) if(!t.neg&&(t.isCjk?(r[1]+" "+(r[12]||"")).toLowerCase().includes(t.low):(t.re.test(r[1])||t.re.test(r[0])||(r[12]&&t.re.test(r[12]))))) n++; return n; }
+let searchId=0;
 function run(){
+  const thisSearch=++searchId;
   const terms=parse($("q").value), type=$("type").value, minSeeds=+$("seeds").value, sort=$("sort").value;
   const [lo,hi]=($("size").value||"-").split("-").map(x=>x===""?null:+x*1073741824);
   matches=[];
+  const checkFiles=new Map();
   for(const r of rows){
     if(type&&r[4]!==type) continue;
     if(minSeeds&&r[6]<minSeeds) continue;
     if(lo!==null&&r[3]<lo) continue;
     if(hi!==null&&(r[3]<0||r[3]>=hi)) continue;
-    let ok=true; for(const t of terms){ if(hit(t,r)===t.neg){ok=false;break} } if(ok) matches.push(r);
+    let ok=true, needFiles=false;
+    for(const t of terms){
+      const found=hit(t,r);
+      if(t.neg&&found){ok=false;break}
+      if(!found&&sqlDb&&r[16]) needFiles=true;
+      else if(!found&&!t.neg){ok=false;break}
+    }
+    if(!ok) continue;
+    if(needFiles) checkFiles.set(r[2],r); else matches.push(r);
   }
+  if(!checkFiles.size){renderMatches(terms,sort);return}
+  // Load one complete file list at a time only when a query needs filenames.
+  const stmt=sqlDb.prepare("SELECT hash,files FROM entries WHERE length(files)>0");
+  $("list").textContent=""; $("more").hidden=true; $("count").textContent="Searching all stored filenames…";
+  function scan(){
+    if(thisSearch!==searchId){try{stmt.free()}catch(e){} return}
+    try{
+      const stop=Date.now()+20;
+      while(stmt.step()){
+        const [hash,files]=stmt.get(), r=checkFiles.get(hash);
+        if(r){
+          r[5]=files||"";
+          if(terms.every(t=>hit(t,r)!==t.neg)) matches.push(r);
+          r[5]="";
+          checkFiles.delete(hash);
+        }
+        if(!checkFiles.size) break;
+        if(Date.now()>=stop){setTimeout(scan,0);return}
+      }
+      stmt.free();
+      renderMatches(terms,sort);
+    }catch(e){try{stmt.free()}catch(_){} $("count").textContent="Could not finish searching this database."}
+  }
+  scan();
+}
+function renderMatches(terms,sort){
   const by={ "Newest":(a,b)=>b[8]-a[8], "Most seeds":(a,b)=>b[6]-a[6]||b[7]-a[7], "Largest":(a,b)=>b[3]-a[3], "Smallest":(a,b)=>(a[3]<0)-(b[3]<0)||a[3]-b[3], "A–Z":(a,b)=>a[0].localeCompare(b[0],"en-GB",{sensitivity:"base"}) };
   if(sort==="Best match"&&terms.some(t=>!t.neg)){ const s=new Map(); for(const r of matches) s.set(r,titleHits(terms,r)); matches.sort((a,b)=>s.get(b)-s.get(a)||b[6]-a[6]||b[8]-a[8]); }
   else matches.sort(by[sort]||by["Newest"]);
@@ -122,15 +159,17 @@ function card(r){
   const c=el("div","card"); c.appendChild(el("div","t",r[0]));
   if(r[0]!==r[1]) c.appendChild(el("div","o",r[1]));
   if(r[12]) c.appendChild(el("div","en","EN  "+r[12]));
-  const files=r[5]?r[5].split("\n").length:0;
-  c.appendChild(el("div","m",[labels[r[4]]||r[4],fmtSize(r[3]),files>1?files+" files":null,r[11]?"Crawled":"Imported",r[10]?"★ Favourite":null].filter(Boolean).join("  ·  ")));
+  const files=r[13]>=0?r[13]:(r[5]?r[5].split("\n").length:0);
+  c.appendChild(el("div","m",[labels[r[4]]||r[4],fmtSize(r[3]),files>1?files.toLocaleString("en-GB")+" files":null,r[15]?"Partial file list":null,r[14]?"Private · use the original torrent":null,r[11]?"Crawled":"Imported",r[10]?"★ Favourite":null].filter(Boolean).join("  ·  ")));
   c.appendChild(el("div","s",(r[6]>=0?"~"+r[6]+" seeds · ":"")+(r[7]>=0?r[7]+" peer reports · ":"")+"first seen "+fmtDate(r[8])));
   c.appendChild(el("div","o",r[2]));
   const b=el("div","btns");
+  if(!r[14]){
   const m=el("button","primary","Copy magnet"); m.onclick=()=>copy(magnet(r),"Magnet link"); b.appendChild(m);
   const o=el("a","btn","Open"); o.href=magnet(r); b.appendChild(o);
   const h=el("button",null,"Copy hash"); h.onclick=()=>copy(r[2],"Infohash"); b.appendChild(h);
-  if(r[5]){ const f=el("button",null,"Files"); let pre=null; f.onclick=()=>{ if(pre){pre.remove();pre=null;return} let text=r[5]; if(sqlDb){ try{ const s=sqlDb.prepare("SELECT files FROM entries WHERE hash=?"); s.bind([r[2]]); if(s.step()) text=s.get()[0]||text; s.free(); }catch(e){} } pre=el("pre",null,text); c.appendChild(pre); }; b.appendChild(f); }
+  }
+  if(r[5]||r[16]){ const f=el("button",null,r[15]?"File list preview":"Files"); let pre=null; f.onclick=()=>{ if(pre){pre.remove();pre=null;return} let text=r[5]; if(sqlDb){ try{ const s=sqlDb.prepare("SELECT files FROM entries WHERE hash=?"); s.bind([r[2]]); if(s.step()) text=s.get()[0]||text; s.free(); }catch(e){toast("Could not load filenames.");return} } pre=el("pre",null,text); c.appendChild(pre); }; b.appendChild(f); }
   c.appendChild(b); return c;
 }
 function more(){
@@ -153,8 +192,22 @@ async function openDb(file){
     ti[0].values.forEach(v=>cols.add(v[1]));
     if(!cols.has("hash")||!cols.has("title")) throw new Error("This file has no DHT Crawler catalogue in it.");
     const c=(n,d)=>cols.has(n)?n:d;
-    const q="SELECT "+[c("clean_title","title"),"title","hash",c("size","-1"),c("category","'Other'"),cols.has("files")?"substr(files,1,3000)":"''",c("seeds","-1"),c("peers","-1"),c("added","0"),c("checked","0"),c("favourite","0"),cols.has("crawled")?"crawled":c("source","0"),c("title_en","''")].join(",")+" FROM entries";
-    const s=db.prepare(q), out=[]; while(s.step()){ const v=s.get(); v[10]=!!v[10]; v[11]=!!v[11]; v[12]=v[12]||""; v[5]=v[5]||""; out.push(v); } s.free();
+    const hasFiles=cols.has("files"), knownPrivacy=cols.has("private_torrent")||cols.has("is_private");
+    const actual=hasFiles?"CASE WHEN length(files)>0 THEN 1+length(files)-length(replace(files,char(10),'')) ELSE 0 END":"0";
+    const q="SELECT "+[c("clean_title","title"),"title","hash",c("size","-1"),c("category","'Other'"),"''",
+      c("seeds","-1"),c("peers","-1"),c("added","0"),c("checked","0"),c("favourite","0"),
+      c("crawled",c("source","0")),c("title_en","''"),c("file_count","-1"),c("private_torrent",c("is_private","0")),actual].join(",")+" FROM entries";
+    const s=db.prepare(q), out=[];
+    try {
+      while(s.step()){
+        const v=s.get(), listed=v[15];
+        v[10]=!!v[10]; v[11]=!!v[11]; v[12]=v[12]||"";
+        v[13]=v[13]>=0?v[13]:listed; v[14]=knownPrivacy?!!v[14]:!v[11]&&listed>0; v[15]=v[13]>listed; v[16]=listed>0;
+        out.push(v);
+      }
+    } finally {s.free()}
+    ++searchId;
+    if(sqlDb){try{sqlDb.close()}catch(_){}}
     rows=out; sqlDb=db; msg.textContent="Loaded "+rows.length.toLocaleString("en-GB")+" entries from "+file.name+". Open another file to switch.";
     $("heading").textContent=file.name; types(); run();
   }catch(e){ msg.textContent="Couldn't open that file: "+(e&&e.message?e.message:e); }

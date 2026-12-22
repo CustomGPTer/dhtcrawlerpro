@@ -14,19 +14,20 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.os.PowerManager
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** User-chosen crawler settings, stored with the app's other settings on this device. */
 object CrawlerSettings {
@@ -44,7 +45,7 @@ object CrawlerSettings {
     fun skipAdult(c: Context) = p(c).getBoolean("crawlSkipAdult", true)
     fun skipBlocked(c: Context) = p(c).getBoolean("crawlSkipBlocked", true)
     fun limit(c: Context) = p(c).getInt("crawlLimit", 500_000).takeIf { it in limits } ?: 500_000
-    /** Daily limit for mobile (metered) data only. Wi-Fi is not limited. */
+    /** Daily estimate for cellular, metered, and unknown transports. */
     fun dailyMb(c: Context) = p(c).getInt("crawlDailyMb", 250).takeIf { it in dataLimits } ?: 250
     fun allowMetered(c: Context) = p(c).getBoolean("metered", false)
     /** Slider stops for how many DHT nodes the crawler keeps and samples. */
@@ -74,7 +75,9 @@ object CrawlerState {
     @Synchronized fun addBytes(c: Context, n: Long, mobile: Boolean) { if (n <= 0) return; rollDay(c); val prefs = p(c); prefs.edit().putLong("bytes", prefs.getLong("bytes", 0) + n).putLong("mobile", prefs.getLong("mobile", 0) + if (mobile) n else 0).apply() }
     @Synchronized fun addSaved(c: Context, n: Int) { if (n <= 0) return; rollDay(c); val prefs = p(c); prefs.edit().putLong("saved", prefs.getLong("saved", 0) + n).putLong("total", prefs.getLong("total", 0) + n).apply() }
     fun line(c: Context): String {
+        if (CrawlerService.stopping) return "Stopping…"
         if (!CrawlerSettings.enabled(c)) return "Off · switch on to discover public torrents automatically"
+        if (!CrawlerService.alive) return "Crawler is off · stop and start again to retry"
         val s = stats
         return if (crawling && s != null) "Crawling%s · %,d DHT nodes · %,d queued · %,d fetching".format(Locale.UK, speedNote, s.nodes, s.queued, s.activeFetches) else status
     }
@@ -92,96 +95,219 @@ class CrawlerService : Service() {
         private const val CHANNEL = "crawler"
         private const val NOTIFICATION = 7
         @Volatile var alive = false
-        const val LOCKED = "Locked · open DHT Crawler Pro and enter your password to carry on crawling"
-        fun start(c: Context) { CrawlerSettings.setEnabled(c, true); c.startForegroundService(Intent(c, CrawlerService::class.java)) }
-        @android.annotation.SuppressLint("ImplicitSamInstance") fun stop(c: Context) { CrawlerSettings.setEnabled(c, false); CrawlerState.status = "Off"; CrawlerState.crawling = false; c.stopService(Intent(c, CrawlerService::class.java)) }
+            private set
+        @Volatile var stopping = false
+            private set
+        @Volatile private var current: CrawlerService? = null
+        private const val MAX_BUFFER_CHARS = 2_000_000
+        private const val LATCH = "crawlerVpnLatched"
+        const val LOCKED = "Locked · open DHT Crawler Pro and unlock the catalogue to resume"
+        // A single control queue serialises teardown and restart across service instances.
+        private val control = Executors.newSingleThreadScheduledExecutor()
+        private val writes = Any()
+        private val maintenance = AtomicInteger()
+        private val revision = AtomicLong()
+        private fun prefs(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        // Older releases had no explicit permission for direct restarts.
+        // An absent choice always waits for VPN until a confirmed Start.
+        private fun latched(c: Context) = prefs(c).getBoolean(LATCH, true)
+        fun start(c: Context, requireVpn: Boolean = false) {
+            val vpn = DhtPath.current(c.getSystemService(ConnectivityManager::class.java))?.link?.vpn == true
+            prefs(c).edit().putBoolean(LATCH, requireVpn || CrawlerSettings.requireVpn(c) || vpn).apply()
+            retry(c)
+        }
+        fun retry(c: Context) {
+            CrawlerSettings.setEnabled(c, true)
+            CrawlerState.status = "Starting…"
+            c.startForegroundService(Intent(c, CrawlerService::class.java))
+        }
+        fun stop(c: Context) {
+            CrawlerSettings.setEnabled(c, false)
+            current?.requestStop()
+            c.stopService(Intent(c, CrawlerService::class.java))
+            if (!alive) CrawlerState.status = "Off"
+        }
+
+        /** Worker only. Invalidate work first, then wait for any in-flight write.
+         * No wait on the UI thread, service callback, or Android looper. */
+        fun <T> withoutPendingSaves(c: Context, action: () -> T): T {
+            maintenance.incrementAndGet()
+            revision.incrementAndGet()
+            try {
+                AndroidDht.cancelAll()
+                current?.route?.close()
+                return synchronized(writes) {
+                    current?.discardBuffer()
+                    action()
+                }
+            } finally {
+                maintenance.decrementAndGet()
+                if (CrawlerSettings.enabled(c)) current?.signal()
+            }
+        }
+
+        fun discardAndStop(c: Context) {
+            withoutPendingSaves(c) {
+                val owner = current
+                stop(c)
+                // The key owner is about to erase the database. Drain any
+                // remaining read operations before it closes the helper.
+                owner?.engine?.stop()
+            }
+        }
         private val adult = Regex("\\b(xxx|porn\\w*|nsfw|hentai|milf|nude|naked|erotic\\w*|onlyfans|fetish|brazzers|camgirl\\w*|sex\\w*)\\b", RegexOption.IGNORE_CASE)
     }
 
-    private val handler = Handler(Looper.getMainLooper())
-    private val control = Executors.newSingleThreadExecutor()
-    private val io = Executors.newSingleThreadExecutor()
-    private lateinit var engine: CrawlEngine
-    /** Null while the password is on and the catalogue has not been unlocked since the phone started. */
+    private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
+    @Volatile private var engine: CrawlEngine? = null
+    @Volatile private var route: AndroidRoute? = null
     @Volatile private var db: Catalogue? = null
+    @Volatile private var commanded = false
+    @Volatile private var closing = false
+    @Volatile private var watchReady = false
+    @Volatile private var charging = false
+    @Volatile private var battery = 100
+    private val signalled = AtomicBoolean()
+    private val watch = RouteWatch({ route }, ::signal)
+    private var timer: ScheduledFuture<*>? = null
+    private var runRevision = -1L
     private val buffer = ArrayList<Triple<Entry, Int, Int>>()
     private val buffered = HashSet<String>()
-    private fun openDb(): Catalogue? = db ?: try { Catalogue.get(this).also { db = it; SearchIndexer.kick(this) } } catch (_: Exception) { null }
+    private var bufferChars = 0
     private var wake: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var network: Network? = null
-    private var engineNetwork: Network? = null
     private var countedBytes = 0L
     private var lastNotice = ""
-    private var ticks = 0
-    private var charging = false
-    private var battery = 100
-    @Volatile private var metered = false
+    private var lastRefresh = 0L
+    private var lastAlerts = 0L
+    private var lastLocks = 0L
+    private var lastFlush = 0L
+    private val policyChanged = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "crawlVpnOnly" && CrawlerSettings.requireVpn(this)) {
+            prefs(this).edit().putBoolean(LATCH, true).apply()
+        }
+        if (key == "crawlEnabled" || key == "crawlVpnOnly" || key == "metered" ||
+            key == "crawlNetwork" || key == "crawlDailyMb" || key == "crawlPauseSaver") {
+            route?.close()
+            signal()
+        }
+    }
+
+    private fun usable(epoch: Long, catalogue: Catalogue) =
+        revision.get() == epoch && maintenance.get() == 0 && CatalogueKey.isCurrent(catalogue.session)
+
+    private fun discardBuffer() = synchronized(buffer) {
+        buffer.clear()
+        buffered.clear()
+        bufferChars = 0
+    }
+
+    private fun sink(epoch: Long, catalogue: Catalogue, connection: DhtRoute) = object : CrawlEngine.Sink {
+        override fun known(hash: String) = !usable(epoch, catalogue) || connection.revoked ||
+            synchronized(buffer) { hash in buffered } || try { catalogue.known(hash) } catch (_: Exception) { true }
+
+        override fun found(entry: Entry, peers: Int, seeds: Int) {
+            if (entry.privateTorrent || !usable(epoch, catalogue) || connection.revoked) return
+            val text = entry.title + "\n" + entry.files
+            val skip = CrawlerSettings.skipAdult(this@CrawlerService) && adult.containsMatchIn(text) ||
+                (CrawlerSettings.skipBlocked(this@CrawlerService) &&
+                    SecureSearchPrefs.get(this@CrawlerService, "blocked", "").lineSequence()
+                        .map { it.trim() }.filter { it.isNotEmpty() }.take(30).any { text.contains(it, true) })
+            if (skip) {
+                synchronized(buffer) { CrawlerState.skippedThisRun++ }
+                return
+            }
+            // Evaluate every captured filename before applying the storage limit.
+            val item = entry.withStorageLimit()
+            val chars = item.title.length + item.files.length + 128
+            synchronized(buffer) {
+                if (!usable(epoch, catalogue) || connection.revoked || closing) return
+                if (bufferChars + chars > MAX_BUFFER_CHARS || buffer.size >= 5000) {
+                    CrawlerState.skippedThisRun++
+                    signal()
+                    return
+                }
+                if (buffered.add(item.hash)) {
+                    buffer.add(Triple(item, peers, seeds))
+                    bufferChars += chars
+                    if (bufferChars >= MAX_BUFFER_CHARS / 2 || buffer.size >= 1000) signal()
+                }
+            }
+        }
+    }
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             val status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL || i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
-            val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1); val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
             if (level >= 0 && scale > 0) battery = level * 100 / scale
-        }
-    }
-    private val netCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(n: Network) { network = n }
-        override fun onLost(n: Network) { if (network == n) network = null }
-    }
-
-    private val sink = object : CrawlEngine.Sink {
-        override fun known(hash: String) = synchronized(buffer) { hash in buffered } || try { db?.known(hash) ?: true } catch (_: Exception) { true }
-        override fun found(entry: Entry, peers: Int, seeds: Int) {
-            val text = entry.title + "\n" + entry.files.take(4000)
-            if (CrawlerSettings.skipAdult(this@CrawlerService) && adult.containsMatchIn(text)) { CrawlerState.skippedThisRun++; return }
-            if (CrawlerSettings.skipBlocked(this@CrawlerService)) {
-                val blocked = getSharedPreferences("settings", MODE_PRIVATE).getString("blocked", "").orEmpty().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.take(30).toList()
-                if (blocked.any { text.contains(it, true) }) { CrawlerState.skippedThisRun++; return }
-            }
-            synchronized(buffer) { if (buffered.add(entry.hash)) buffer += Triple(entry, peers, seeds) }
+            signal()
         }
     }
 
-    private val tick = object : Runnable { override fun run() { try { evaluate() } catch (_: Exception) { }; handler.postDelayed(this, 2000) } }
+    private fun signal() {
+        if (!closing && signalled.compareAndSet(false, true)) control.execute {
+            signalled.set(false)
+            tick()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
     override fun onCreate() {
         super.onCreate()
-        alive = true
-        openDb()
-        engine = CrawlEngine(sink)
-        CrawlerState.stats = engine.stats; CrawlerState.savedThisRun = 0; CrawlerState.skippedThisRun = 0
         getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL, "Background crawler", NotificationManager.IMPORTANCE_LOW).apply { description = "Shown while DHT Crawler Pro is discovering public torrents"; setShowBadge(false) })
         startInForeground("Starting…")
+        current = this
+        alive = true
+        stopping = false
+        CrawlerState.status = "Starting…"
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val cm = getSystemService(ConnectivityManager::class.java)
-        network = cm.activeNetwork
-        cm.registerDefaultNetworkCallback(netCallback)
-        handler.post(tick)
+        prefs(this).registerOnSharedPreferenceChangeListener(policyChanged)
+        try { cm.registerDefaultNetworkCallback(watch); watchReady = true } catch (_: Exception) {}
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP || !CrawlerSettings.enabled(this)) {
             CrawlerSettings.setEnabled(this, false)
-            CrawlerState.status = "Off"; CrawlerState.crawling = false
-            stopSelf(); return START_NOT_STICKY
+            requestStop()
+            stopSelf()
+            return START_NOT_STICKY
         }
-        startInForeground(lastNotice.ifEmpty { "Starting…" })
+        commanded = true
+        if (timer == null) {
+            control.execute { CrawlerState.savedThisRun = 0; CrawlerState.skippedThisRun = 0 }
+            timer = control.scheduleWithFixedDelay(::tick, 0, 1, TimeUnit.SECONDS)
+        }
         return START_STICKY
     }
 
+    private fun requestStop() {
+        closing = true
+        stopping = true
+        CrawlerState.status = "Stopping…"
+        route?.close() // Cancels TCP, UDP and DNS immediately, even if a write is in flight.
+    }
+
     override fun onDestroy() {
-        alive = false
-        handler.removeCallbacksAndMessages(null)
-        try { unregisterReceiver(batteryReceiver) } catch (_: Exception) { }
-        try { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) } catch (_: Exception) { }
-        CrawlerState.crawling = false
-        if (!CrawlerSettings.enabled(this)) CrawlerState.status = "Off"
-        control.execute { engine.stop(); countBytes(); flush(); releaseLocks() }
-        control.shutdown(); io.shutdown()
+        requestStop()
+        timer?.cancel(false)
+        prefs(this).unregisterOnSharedPreferenceChangeListener(policyChanged)
+        try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
+        try { cm.unregisterNetworkCallback(watch) } catch (_: Exception) {}
+        control.execute {
+            try { pause(final = true) }
+            finally {
+                if (current === this) {
+                    current = null
+                    alive = false
+                    stopping = false
+                    CrawlerState.status = "Off"
+                }
+                CatalogueKey.crawlerStopped(applicationContext)
+            }
+        }
         super.onDestroy()
     }
 
@@ -200,84 +326,194 @@ class CrawlerService : Service() {
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop crawler", stop).build())
             .build()
     }
 
-    /** Works out whether crawling is allowed right now and why not, in plain words. */
-    private fun blocker(): String? {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        val n = network ?: cm.activeNetwork ?: return "Waiting for an internet connection"
-        val caps = cm.getNetworkCapabilities(n) ?: return "Waiting for an internet connection"
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return "Waiting for an internet connection"
-        val unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        metered = !unmetered
-        when (CrawlerSettings.network(this)) {
-            "wifi" -> if (!unmetered) return "Waiting for Wi-Fi"
-            "wifi_charging" -> { if (!unmetered) return "Waiting for Wi-Fi and the charger"; if (!charging) return "Waiting for the charger" }
-            else -> if (!unmetered && !CrawlerSettings.allowMetered(this)) return "Waiting for Wi-Fi · mobile data is off in Settings"
-        }
-        if (CrawlerSettings.requireVpn(this) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return "Waiting for a VPN"
-        if (!charging && CrawlerSettings.pauseSaver(this) && getSystemService(PowerManager::class.java).isPowerSaveMode) return "Paused while Battery Saver is on"
+    private fun validRun() = !closing && current === this && CrawlerSettings.enabled(this) && maintenance.get() == 0
+
+    private fun blocker(path: DhtPath): String? {
+        if (!watchReady || !watch.allows(path.network)) return "Waiting for network permission"
+        if (latched(this) && !path.link.vpn)
+            return if (CrawlerSettings.requireVpn(this)) "Waiting for a VPN"
+                else "VPN required for this session · stop and start to choose a new connection."
+        val mode = CrawlerSettings.network(this)
+        path.link.blocker(CrawlerSettings.requireVpn(this), CrawlerSettings.allowMetered(this), mode != "any")?.let { return it }
+        if (mode == "wifi_charging" && !charging) return "Waiting for the charger"
+        if (!charging && CrawlerSettings.pauseSaver(this) && getSystemService(PowerManager::class.java).isPowerSaveMode)
+            return "Paused while Battery Saver is on"
         if (!charging && battery < 15) return "Paused · battery below 15%"
-        val mb = CrawlerSettings.dailyMb(this)
-        if (metered && mb > 0 && CrawlerState.mobileToday(this) >= mb * 1_048_576L) return "Paused · today's ${CrawlerSettings.dataLimits[mb]} mobile data limit reached"
         return null
     }
 
-    private fun evaluate() {
-        if (!CrawlerSettings.enabled(this)) { stopSelf(); return }
-        ticks++
-        val reason = if (openDb() == null) LOCKED else blocker()
-        val ultra = CrawlerSettings.speed(this) == "ultra"
-        engine.speed = CrawlerSettings.engineSpeed(this, !metered, charging)
-        CrawlerState.speedNote = when { !ultra -> ""; engine.speed == CrawlEngine.ULTRA -> " · Ultra"; else -> " · Extra fast until on Wi-Fi and charging" }
-        engine.maxNodes = CrawlerSettings.nodes(this)
-        val current = network
-        if (reason == null) {
-            if (!engine.running || engineNetwork != current) {
-                val restart = engine.running
-                engineNetwork = current
-                CrawlerState.crawling = true
-                control.execute {
-                    try { if (restart) engine.stop(); engine.start(); acquireLocks() }
-                    catch (_: Exception) { CrawlerState.crawling = false; CrawlerState.status = "Waiting · the network is not ready" }
-                }
-            }
-        } else {
+    private fun allowance(path: DhtPath): Long {
+        val mb = CrawlerSettings.dailyMb(this)
+        if (!path.link.mobileBudget || mb == 0) return Long.MAX_VALUE
+        return mb * 1_048_576L - CrawlerState.mobileToday(this)
+    }
+
+    private fun tick() {
+        if (!commanded || closing || current !== this) return
+        if (!CrawlerSettings.enabled(this)) { requestStop(); stopSelf(); return }
+        val reason = try { evaluate() }
+        catch (_: CatalogueKey.Locked) { LOCKED }
+        catch (_: Exception) { "Paused · catalogue or network unavailable. Retrying…" }
+        if (reason != null) {
+            route?.close()
             CrawlerState.status = reason
-            if (engine.running || CrawlerState.crawling) { CrawlerState.crawling = false; control.execute { engine.stop(); releaseLocks() } }
+            try { pause(final = false) } catch (_: Exception) {}
         }
-        if (CrawlerState.crawling && ticks % 300 == 0) control.execute { acquireLocks() }
-        control.execute { countBytes() }
-        if (ticks % 2 == 0) io.execute { flush() }
-        val text = if (CrawlerState.crawling) "%,d found this run · %,d queued · %s today".format(Locale.UK, CrawlerState.savedThisRun, engine.stats.queued, CrawlerState.size(CrawlerState.bytesToday(this))) else reason ?: "Starting…"
-        if (text != lastNotice && (ticks % 3 == 0 || !CrawlerState.crawling)) { lastNotice = text; try { getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(text)) } catch (_: Exception) { } }
+        if (!commanded || closing || current !== this) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val stats = engine?.stats
+        val text = if (stats != null && CrawlerState.crawling)
+            "%,d found this run · %,d queued · %s today".format(Locale.UK, CrawlerState.savedThisRun, stats.queued, CrawlerState.size(CrawlerState.bytesToday(this)))
+        else CrawlerState.status
+        if (text != lastNotice && (now - lastRefresh >= 5000 || !CrawlerState.crawling || lastNotice.isEmpty())) {
+            lastNotice = text
+            lastRefresh = now
+            try { getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(text)) } catch (_: Exception) {}
+        }
+    }
+
+    private fun evaluate(): String? {
+        if (maintenance.get() > 0) return "Paused for catalogue maintenance"
+        if (!watchReady) return "Network monitoring unavailable · stop and start to retry"
+        val path = DhtPath.current(cm) ?: return "Waiting for an internet connection"
+        blocker(path)?.let { return it }
+        // Attribute the last bytes to the old route before checking the next allowance.
+        if (engine != null && (route?.revoked != false || route?.path != path ||
+            revision.get() != runRevision || db?.let { CatalogueKey.isCurrent(it.session) } != true)) {
+            pause(final = false)
+        }
+        countBytes()
+        if (allowance(path) <= 0) return "Paused · daily mobile data limit reached"
+        val now = android.os.SystemClock.elapsedRealtime()
+        val speed = CrawlerSettings.engineSpeed(this, path.link.wifiOnly, charging)
+        CrawlerState.speedNote = when {
+            CrawlerSettings.speed(this) != "ultra" -> ""
+            speed == CrawlEngine.ULTRA -> " · Ultra"
+            else -> " · Extra fast until on Wi-Fi and charging"
+        }
+        if (engine == null) {
+            if (!validRun()) return "Paused"
+            val epoch = revision.get()
+            val catalogue = try {
+                Catalogue.get(this).also { it.readableDatabase }
+            } catch (_: CatalogueKey.Locked) { return LOCKED }
+            catch (_: Exception) { return "Catalogue unavailable · check storage or open the app" }
+            if (!usable(epoch, catalogue) || !validRun()) return "Paused"
+            db = catalogue
+            runRevision = epoch
+            if (path.link.vpn && !latched(this)) {
+                // Save before sending. A process restart must not turn VPN loss into direct traffic.
+                if (!prefs(this).edit().putBoolean(LATCH, true).commit()) return "Cannot save VPN protection · paused"
+            }
+            val connection = AndroidRoute(cm, path, allowance(path)) {
+                validRun() && usable(epoch, catalogue) && blocker(path) == null
+            }
+            route = connection
+            val next = CrawlEngine(sink(epoch, catalogue, connection))
+            next.speed = speed
+            next.maxNodes = CrawlerSettings.nodes(this)
+            engine = next
+            countedBytes = 0L
+            try {
+                connection.verify()
+                next.start(connection)
+                connection.verify()
+            } catch (_: Exception) { return "Paused · the selected network is not ready" }
+            CrawlerState.stats = next.stats
+            CrawlerState.crawling = true
+            CrawlerState.status = "Crawling"
+            SearchIndexer.kick(this)
+            acquireLocks()
+            lastLocks = now
+        }
+        engine?.let { it.speed = speed; it.maxNodes = CrawlerSettings.nodes(this) }
+        if (now - lastLocks >= 600_000L) { acquireLocks(); lastLocks = now }
+        if (now - lastFlush >= 4000L || synchronized(buffer) { bufferChars >= MAX_BUFFER_CHARS / 2 || buffer.size >= 1000 }) {
+            flush()
+            lastFlush = now
+        }
+        if (now - lastAlerts >= 30_000L) {
+            checkAlerts(false)
+            lastAlerts = now
+        }
+        return null
+    }
+
+    /** Must run on the serial control worker. Keep the key lease until after
+     * all worker threads exit and the last permitted batch has been written. */
+    private fun pause(final: Boolean) {
+        val wasUsingDb = db != null
+        try {
+            route?.close()
+            engine?.stop()
+            countBytes()
+            if (wasUsingDb) {
+                flush()
+                checkAlerts(true)
+            }
+        } finally {
+            route = null
+            engine = null
+            db = null
+            discardBuffer()
+            releaseLocks()
+            CrawlerState.stats = null
+            CrawlerState.crawling = false
+            if (!final && wasUsingDb) CatalogueKey.crawlerStopped(applicationContext, true)
+        }
     }
 
     private fun countBytes() {
-        val total = engine.stats.bytesIn.get() + engine.stats.bytesOut.get()
-        if (total > countedBytes) { CrawlerState.addBytes(this, total - countedBytes, metered); countedBytes = total }
+        val stats = engine?.stats ?: return
+        val total = stats.bytesIn.get() + stats.bytesOut.get()
+        if (total > countedBytes) {
+            CrawlerState.addBytes(this, total - countedBytes, route?.path?.link?.mobileBudget == true)
+            countedBytes = total
+        }
     }
 
-    private fun flush() {
-        val db = db ?: return
-        val batch = synchronized(buffer) { if (buffer.isEmpty()) return; ArrayList(buffer).also { buffer.clear() } }
-        try {
-            val added = db.saveCrawled(batch)
-            if (added > 0) { TranslationWorker.kick(this); try { SearchAlerts.check(this) } catch (_: Exception) { } }
+    private fun checkAlerts(force: Boolean) = synchronized(writes) {
+        val catalogue = db ?: return@synchronized
+        if (usable(runRevision, catalogue)) {
+            try { SearchAlerts.check(this, force = force) } catch (_: Exception) {}
+        }
+    }
+
+    private fun flush() = synchronized(writes) {
+        val catalogue = db ?: return@synchronized
+        if (!usable(runRevision, catalogue)) { discardBuffer(); return@synchronized }
+        val batch = synchronized(buffer) { buffer.toList() }
+        if (batch.isEmpty()) return@synchronized
+        val added = catalogue.saveCrawled(batch)
+        synchronized(buffer) {
+            buffer.subList(0, batch.size).clear()
+            batch.forEach {
+                buffered.remove(it.first.hash)
+                bufferChars -= it.first.title.length + it.first.files.length + 128
+            }
+        }
+        if (!usable(runRevision, catalogue)) return@synchronized
+        if (added > 0) {
             CrawlerState.savedThisRun += added
             CrawlerState.addSaved(this, added)
-            synchronized(buffer) { batch.forEach { buffered.remove(it.first.hash) } }
-        } catch (_: Exception) { synchronized(buffer) { if (buffer.size < 5000) buffer.addAll(batch) else batch.forEach { buffered.remove(it.first.hash) } }; return }
+            TranslationWorker.kick(this)
+            checkAlerts(false)
+        }
         try {
-            val keep = try { Presets.read(this).map { it.filter }.filter { it.query.isNotBlank() } } catch (_: Exception) { emptyList() }
-            db.pruneCrawled(CrawlerSettings.limit(this), keep, SearchAlerts.terms(this, "blocked"), SearchAlerts.terms(this, "allowed"))
-        } catch (_: Exception) { }
+            // Decode every protection rule before invoking any destructive operation.
+            // A missing key, bad preset or malformed filter must skip the entire prune.
+            val keep = Presets.read(this).map { it.filter }.filter { it.query.isNotBlank() }
+            val blocked = SearchAlerts.terms(this, "blocked")
+            val allowed = SearchAlerts.terms(this, "allowed")
+            if (usable(runRevision, catalogue)) catalogue.pruneCrawled(CrawlerSettings.limit(this), keep, blocked, allowed)
+        } catch (_: Exception) { /* Never prune without protection rules. */ }
     }
-
     @Suppress("DEPRECATION")
     private fun acquireLocks() {
         if (wake == null) wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DHTCrawlerPro:crawl").apply { setReferenceCounted(false) }

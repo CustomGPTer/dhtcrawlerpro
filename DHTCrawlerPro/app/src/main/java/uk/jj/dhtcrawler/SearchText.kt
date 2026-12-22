@@ -193,7 +193,7 @@ object SearchSql {
             else "(" + tags.flatMap { Quality.like(it) }.joinToString(" OR ") { a += "%" + esc(it) + "%"; "title LIKE ? ESCAPE '\\'" } + ")"
         if (res.isNotEmpty()) c += qualityClause(res)
         other.forEach { c += qualityClause(listOf(it)) }
-        if (f.hideDead) c += "(checked=0 OR seeds>0 OR peers>0)"
+        if (f.hideDead) c += "NOT (checked>0 AND seeds=0 AND peers=0)"
         if (f.hideOpened) c += "opened=0"
         if (f.hideJunk) c += "junk=0"
         blocked.filter { it.isNotBlank() }.take(30).forEach { c += "NOT " + like(it, a) }
