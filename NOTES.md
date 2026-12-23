@@ -1,12 +1,11 @@
-DHT Crawler Pro 1.0.6
+DHT Crawler Pro 1.0.7
 
-- After updating, open DHT Crawler Pro and start the crawler again. Until you do, it waits for a VPN.
-- The VPN setting covers crawling and availability checks. If the VPN drops, they stop and don't carry on over your normal connection.
-- Private torrents never have public checks, trackers or magnet links. Files you imported in earlier versions are treated as private until you add the original .torrent again.
-- Encrypted backups hold up to 2,000,000 entries, with favourites, settings and searches, and are checked twice before anything is merged.
-- Search history, saved searches and keyword lists are now encrypted too.
-- An unreadable key no longer resets the catalogue. You can retry, keep it as it is or choose to reset.
-- Clear removes the catalogue, favourites, searches and history together, and Stop shuts the crawler down fully.
-- Longer file lists are kept and searched, and Hide dead only hides entries with no seeds and no peers.
+- With a password set, the crawler now keeps going while the app is locked, instead of stopping until you unlock.
+- Anything it finds while locked is encrypted on your phone straight away, with a key only your password or fingerprint can open. It joins your catalogue when you next unlock, with duplicates and blocked keywords removed then.
+- While the app is locked the catalogue key is cleared from memory, and the notification shows counts only, never titles.
+- Up to 256 MB can be held while locked. If that fills, crawling pauses until you unlock.
+- Clear, Remove crawled entries and a full erase also remove anything waiting to be added.
+- New switch in Crawler settings: Keep crawling while the app is locked (on by default).
+- After updating, unlock the app once so locked crawling can set up its keys.
 
 Installs over the earlier version and keeps everything.
