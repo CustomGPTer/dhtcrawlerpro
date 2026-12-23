@@ -65,8 +65,6 @@ object CrawlerState {
     /** " · Ultra", or the reason Ultra is held at Extra fast. */
     @Volatile var speedNote = ""
     @Volatile var skippedThisRun = 0L
-    /** Found while the app was locked and kept encrypted in the holding store. */
-    @Volatile var heldThisRun = 0L
     private fun p(c: Context) = c.getSharedPreferences("crawler_stats", Context.MODE_PRIVATE)
     private fun today() = SimpleDateFormat("yyyyMMdd", Locale.UK).format(Date())
     @Synchronized fun rollDay(c: Context) { val prefs = p(c); if (prefs.getString("day", "") != today()) prefs.edit().putString("day", today()).putLong("bytes", 0).putLong("mobile", 0).putLong("saved", 0).apply() }
@@ -103,8 +101,7 @@ class CrawlerService : Service() {
         @Volatile private var current: CrawlerService? = null
         private const val MAX_BUFFER_CHARS = 2_000_000
         private const val LATCH = "crawlerVpnLatched"
-        const val LOCKED = "Locked · open DHT Crawler Pro and unlock the catalogue to resume"
-        const val HELD_FULL = "Locked · the encrypted holding store is full. Unlock DHT Crawler Pro to add what was found"
+        const val UPDATE_WAITING = "Update waiting · open DHT Crawler Pro once to finish updating the catalogue"
         // A single control queue serialises teardown and restart across service instances.
         private val control = Executors.newSingleThreadScheduledExecutor()
         private val writes = Any()
@@ -158,39 +155,27 @@ class CrawlerService : Service() {
                 owner?.engine?.stop()
             }
         }
-        /** Adds everything found while locked to the catalogue. Worker only; needs the unlocked catalogue. */
-        fun mergeHeld(c: Context): Int {
-            if (CrawlInbox.pending(c) == 0) return 0
+        /** One-off, from [CatalogueUpgrade]: adds anything 1.0.7 left in its encrypted holding store. Needs the unlocked key. */
+        fun mergeLegacyInbox(c: Context, progress: (Int) -> Unit): Int {
             val catalogue = Catalogue.get(c)
-            return synchronized(writes) {
-                val epoch = revision.get()
-                val added = mergeInto(c, catalogue, Int.MAX_VALUE)
-                if (added > 0) { prune(c, catalogue, epoch); try { SearchAlerts.check(c, force = true) } catch (_: Exception) {} }
-                added
-            }
-        }
-
-        /** Hold [writes]. Applies every filter that could not run while locked, then saves. */
-        private fun mergeInto(c: Context, catalogue: Catalogue, maxFiles: Int): Int {
-            if (maintenance.get() > 0 || !CatalogueKey.isCurrent(catalogue.session)) return 0
-            val epoch = revision.get()
             val skipAdult = CrawlerSettings.skipAdult(c)
-            // Read before decrypting anything. If the blocked list cannot be read, nothing is merged.
             val blocked = if (CrawlerSettings.skipBlocked(c)) SecureSearchPrefs.get(c, "blocked", "").lineSequence()
                 .map { it.trim() }.filter { it.isNotEmpty() }.take(30).toList() else emptyList()
-            val r = CrawlInbox.drain(c, maxFiles) { batch ->
-                if (revision.get() != epoch || maintenance.get() > 0 || !CatalogueKey.isCurrent(catalogue.session)) throw CatalogueKey.Locked()
+            var added = 0
+            val r = CrawlInbox.drain(c, Int.MAX_VALUE) { batch ->
                 val keep = batch.filter { (e, _, _) ->
                     val text = e.title + "\n" + e.files
                     !e.privateTorrent && !(skipAdult && adult.containsMatchIn(text)) && blocked.none { text.contains(it, true) }
                 }
-                CrawlerState.skippedThisRun += batch.size - keep.size
-                if (keep.isEmpty()) 0 else catalogue.saveCrawled(keep)
+                val n = if (keep.isEmpty()) 0 else synchronized(writes) { catalogue.saveCrawled(keep) }
+                added += n; progress(added); n
             }
             if (r.added > 0) {
                 CrawlerState.addSaved(c, r.added)
+                synchronized(writes) { prune(c, catalogue, revision.get()) }
                 TranslationWorker.kick(c)
                 SearchIndexer.kick(c)
+                try { SearchAlerts.check(c, force = true) } catch (_: Exception) {}
             }
             return r.added
         }
@@ -202,7 +187,7 @@ class CrawlerService : Service() {
                 val keep = Presets.read(c).map { it.filter }.filter { it.query.isNotBlank() }
                 val blocked = SearchAlerts.terms(c, "blocked")
                 val allowed = SearchAlerts.terms(c, "allowed")
-                if (revision.get() == epoch && maintenance.get() == 0 && CatalogueKey.isCurrent(catalogue.session))
+                if (revision.get() == epoch && maintenance.get() == 0 && Catalogue.isCurrent(catalogue.session))
                     catalogue.pruneCrawled(CrawlerSettings.limit(c), keep, blocked, allowed)
             } catch (_: Exception) { /* Never prune without protection rules. */ }
         }
@@ -213,10 +198,6 @@ class CrawlerService : Service() {
     @Volatile private var engine: CrawlEngine? = null
     @Volatile private var route: AndroidRoute? = null
     @Volatile private var db: Catalogue? = null
-    /** True while the run is writing to the encrypted holding store because the catalogue is locked. */
-    @Volatile private var holdingRun = false
-    /** Refreshed every tick, so per-item checks never touch storage. */
-    @Volatile private var holdReady = false
     @Volatile private var commanded = false
     @Volatile private var closing = false
     @Volatile private var watchReady = false
@@ -242,18 +223,14 @@ class CrawlerService : Service() {
             prefs(this).edit().putBoolean(LATCH, true).apply()
         }
         if (key == "crawlEnabled" || key == "crawlVpnOnly" || key == "metered" ||
-            key == "crawlNetwork" || key == "crawlDailyMb" || key == "crawlPauseSaver" || key == "crawlWhileLocked") {
+            key == "crawlNetwork" || key == "crawlDailyMb" || key == "crawlPauseSaver") {
             route?.close()
             signal()
         }
     }
 
     private fun usable(epoch: Long, catalogue: Catalogue) =
-        revision.get() == epoch && maintenance.get() == 0 && CatalogueKey.isCurrent(catalogue.session)
-    /** A holding run is valid only while the catalogue stays closed. */
-    private fun holding(epoch: Long) =
-        revision.get() == epoch && maintenance.get() == 0 && !CatalogueKey.isOpen && holdReady
-    private fun valid(epoch: Long, catalogue: Catalogue?) = if (catalogue == null) holding(epoch) else usable(epoch, catalogue)
+        revision.get() == epoch && maintenance.get() == 0 && Catalogue.isCurrent(catalogue.session)
 
     private fun discardBuffer() = synchronized(buffer) {
         buffer.clear()
@@ -261,16 +238,16 @@ class CrawlerService : Service() {
         bufferChars = 0
     }
 
-    // In a holding run the catalogue is closed: duplicates and blocked keywords are dealt with on merge.
-    private fun sink(epoch: Long, catalogue: Catalogue?, connection: DhtRoute) = object : CrawlEngine.Sink {
-        override fun known(hash: String) = !valid(epoch, catalogue) || connection.revoked ||
-            synchronized(buffer) { hash in buffered } || (catalogue != null && try { catalogue.known(hash) } catch (_: Exception) { true })
+    // The catalogue is plain and stays open while the app is locked, so the crawler saves straight into it.
+    private fun sink(epoch: Long, catalogue: Catalogue, connection: DhtRoute) = object : CrawlEngine.Sink {
+        override fun known(hash: String) = !usable(epoch, catalogue) || connection.revoked ||
+            synchronized(buffer) { hash in buffered } || try { catalogue.known(hash) } catch (_: Exception) { true }
 
         override fun found(entry: Entry, peers: Int, seeds: Int) {
-            if (entry.privateTorrent || !valid(epoch, catalogue) || connection.revoked) return
+            if (entry.privateTorrent || !usable(epoch, catalogue) || connection.revoked) return
             val text = entry.title + "\n" + entry.files
             val skip = CrawlerSettings.skipAdult(this@CrawlerService) && adult.containsMatchIn(text) ||
-                (catalogue != null && CrawlerSettings.skipBlocked(this@CrawlerService) && try {
+                (CrawlerSettings.skipBlocked(this@CrawlerService) && try {
                     SecureSearchPrefs.get(this@CrawlerService, "blocked", "").lineSequence()
                         .map { it.trim() }.filter { it.isNotEmpty() }.take(30).any { text.contains(it, true) }
                 } catch (_: Exception) { true })
@@ -282,7 +259,7 @@ class CrawlerService : Service() {
             val item = entry.withStorageLimit()
             val chars = item.title.length + item.files.length + 128
             synchronized(buffer) {
-                if (!valid(epoch, catalogue) || connection.revoked || closing) return
+                if (!usable(epoch, catalogue) || connection.revoked || closing) return
                 if (bufferChars + chars > MAX_BUFFER_CHARS || buffer.size >= 5000) {
                     CrawlerState.skippedThisRun++
                     signal()
@@ -338,7 +315,7 @@ class CrawlerService : Service() {
         }
         commanded = true
         if (timer == null) {
-            control.execute { CrawlerState.savedThisRun = 0; CrawlerState.skippedThisRun = 0; CrawlerState.heldThisRun = 0 }
+            control.execute { CrawlerState.savedThisRun = 0; CrawlerState.skippedThisRun = 0 }
             timer = control.scheduleWithFixedDelay(::tick, 0, 1, TimeUnit.SECONDS)
         }
         return START_STICKY
@@ -366,7 +343,6 @@ class CrawlerService : Service() {
                     stopping = false
                     CrawlerState.status = "Off"
                 }
-                CatalogueKey.crawlerStopped(applicationContext)
             }
         }
         super.onDestroy()
@@ -419,7 +395,8 @@ class CrawlerService : Service() {
         if (!commanded || closing || current !== this) return
         if (!CrawlerSettings.enabled(this)) { requestStop(); stopSelf(); return }
         val reason = try { evaluate() }
-        catch (_: CatalogueKey.Locked) { LOCKED }
+        catch (_: CatalogueUpgrade.Pending) { UPDATE_WAITING }
+        catch (_: CatalogueKey.Locked) { "Paused · the catalogue is being reset" }
         catch (_: Exception) { "Paused · catalogue or network unavailable. Retrying…" }
         if (reason != null) {
             route?.close()
@@ -429,9 +406,7 @@ class CrawlerService : Service() {
         if (!commanded || closing || current !== this) return
         val now = android.os.SystemClock.elapsedRealtime()
         val stats = engine?.stats
-        val text = if (stats != null && CrawlerState.crawling && holdingRun)
-            "Locked · %,d found, stored encrypted until you unlock · %s today".format(Locale.UK, CrawlerState.heldThisRun, CrawlerState.size(CrawlerState.bytesToday(this)))
-        else if (stats != null && CrawlerState.crawling)
+        val text = if (stats != null && CrawlerState.crawling)
             "%,d found this run · %,d queued · %s today".format(Locale.UK, CrawlerState.savedThisRun, stats.queued, CrawlerState.size(CrawlerState.bytesToday(this)))
         else CrawlerState.status
         if (text != lastNotice && (now - lastRefresh >= 5000 || !CrawlerState.crawling || lastNotice.isEmpty())) {
@@ -443,21 +418,13 @@ class CrawlerService : Service() {
 
     private fun evaluate(): String? {
         if (maintenance.get() > 0) return "Paused for catalogue maintenance"
-        holdReady = CrawlInbox.ready(this)
-        // Never keep the catalogue key in memory while locked and idle once the holding store can take over.
-        if (engine == null && CatalogueKey.uiLocked && !CatalogueKey.unlockPending && CatalogueKey.isOpen && holdReady) {
-            CatalogueKey.crawlerStopped(applicationContext, true)
-        }
         if (!watchReady) return "Network monitoring unavailable · stop and start to retry"
         val path = DhtPath.current(cm) ?: return "Waiting for an internet connection"
         blocker(path)?.let { return it }
         // Attribute the last bytes to the old route before checking the next allowance.
-        val sessionChanged = if (holdingRun) CatalogueKey.isOpen || !holdReady
-            else db?.let { CatalogueKey.isCurrent(it.session) } != true
-        // When the app locks, hand over to the holding store so the catalogue key can be cleared.
-        val handOver = !holdingRun && CatalogueKey.uiLocked && !CatalogueKey.unlockPending && holdReady
+        val sessionChanged = db?.let { Catalogue.isCurrent(it.session) } != true
         if (engine != null && (route?.revoked != false || route?.path != path ||
-            revision.get() != runRevision || sessionChanged || handOver)) {
+            revision.get() != runRevision || sessionChanged)) {
             pause(final = false)
         }
         countBytes()
@@ -472,27 +439,20 @@ class CrawlerService : Service() {
         if (engine == null) {
             if (!validRun()) return "Paused"
             val epoch = revision.get()
-            val catalogue: Catalogue? = if (CatalogueKey.uiLocked && !CatalogueKey.unlockPending && holdReady) null else try {
+            // Locking the app does not stop the crawler: the catalogue is not encrypted, so no key is needed.
+            val catalogue: Catalogue = try {
                 Catalogue.get(this).also { it.readableDatabase }
-            } catch (_: CatalogueKey.Locked) { null }
+            } catch (e: CatalogueKey.Locked) { throw e }
             catch (_: Exception) { return "Catalogue unavailable · check storage or open the app" }
-            if (catalogue == null) {
-                if (!holdReady) return LOCKED
-                if (CrawlInbox.full(this)) return HELD_FULL
-            }
-            if (!valid(epoch, catalogue) || !validRun()) return "Paused"
+            if (!usable(epoch, catalogue) || !validRun()) return "Paused"
             db = catalogue
-            holdingRun = catalogue == null
             runRevision = epoch
-            if (catalogue != null && CatalogueKey.passwordOn(this) && CrawlInbox.enabled(this)) {
-                try { CrawlInbox.ensureKeys(this) } catch (_: Exception) { }
-            }
             if (path.link.vpn && !latched(this)) {
                 // Save before sending. A process restart must not turn VPN loss into direct traffic.
                 if (!prefs(this).edit().putBoolean(LATCH, true).commit()) return "Cannot save VPN protection · paused"
             }
             val connection = AndroidRoute(cm, path, allowance(path)) {
-                validRun() && valid(epoch, catalogue) && blocker(path) == null
+                validRun() && usable(epoch, catalogue) && blocker(path) == null
             }
             route = connection
             val next = CrawlEngine(sink(epoch, catalogue, connection))
@@ -507,8 +467,8 @@ class CrawlerService : Service() {
             } catch (_: Exception) { return "Paused · the selected network is not ready" }
             CrawlerState.stats = next.stats
             CrawlerState.crawling = true
-            CrawlerState.status = if (holdingRun) "Crawling while locked" else "Crawling"
-            if (!holdingRun) SearchIndexer.kick(this)
+            CrawlerState.status = "Crawling"
+            SearchIndexer.kick(this)
             acquireLocks()
             lastLocks = now
         }
@@ -518,8 +478,7 @@ class CrawlerService : Service() {
             flush()
             lastFlush = now
         }
-        if (holdingRun && CrawlInbox.full(this)) { pause(final = false); return HELD_FULL }
-        if (!holdingRun && now - lastAlerts >= 30_000L) {
+        if (now - lastAlerts >= 30_000L) {
             checkAlerts(false)
             lastAlerts = now
         }
@@ -534,18 +493,16 @@ class CrawlerService : Service() {
             route?.close()
             engine?.stop()
             countBytes()
-            if (wasUsingDb || holdingRun) flush()
+            if (wasUsingDb) flush()
             if (wasUsingDb) checkAlerts(true)
         } finally {
             route = null
             engine = null
             db = null
-            holdingRun = false
             discardBuffer()
             releaseLocks()
             CrawlerState.stats = null
             CrawlerState.crawling = false
-            if (!final && wasUsingDb) CatalogueKey.crawlerStopped(applicationContext, true)
         }
     }
 
@@ -565,25 +522,23 @@ class CrawlerService : Service() {
         }
     }
 
+    /** Saves what has been found. A failed save keeps the batch for the next try instead of stopping the crawl. */
     private fun flush() = synchronized(writes) {
-        if (holdingRun) { hold(); return@synchronized }
         val catalogue = db ?: return@synchronized
-        if (!usable(runRevision, catalogue)) {
-            // The lock closed the catalogue mid-run: keep what was found, encrypted. Clear and erase discard.
-            if (revision.get() == runRevision && maintenance.get() == 0 && !CatalogueKey.isOpen && holdReady) hold() else discardBuffer()
-            return@synchronized
-        }
-        // Anything found while locked goes in first, a few batches at a time.
-        try { if (CrawlInbox.pending(this) > 0) mergeInto(this, catalogue, 8) } catch (_: Exception) { }
+        if (!usable(runRevision, catalogue)) { discardBuffer(); return@synchronized }
         val batch = synchronized(buffer) { buffer.toList() }
         if (batch.isEmpty()) return@synchronized
-        val added = catalogue.saveCrawled(batch)
+        val added = try { catalogue.saveCrawled(batch) } catch (_: Exception) {
+            if (!usable(runRevision, catalogue)) discardBuffer()
+            return@synchronized
+        }
         synchronized(buffer) {
-            buffer.subList(0, batch.size).clear()
+            if (buffer.size >= batch.size) buffer.subList(0, batch.size).clear() else buffer.clear()
             batch.forEach {
                 buffered.remove(it.first.hash)
                 bufferChars -= it.first.title.length + it.first.files.length + 128
             }
+            if (bufferChars < 0 || buffer.isEmpty()) bufferChars = buffer.sumOf { it.first.title.length + it.first.files.length + 128 }
         }
         if (!usable(runRevision, catalogue)) return@synchronized
         if (added > 0) {
@@ -595,23 +550,6 @@ class CrawlerService : Service() {
         prune(this, catalogue, runRevision)
     }
 
-    /** Encrypts the buffer into the holding store. Hold [writes]. */
-    private fun hold() {
-        val batch = synchronized(buffer) { buffer.toList() }
-        if (batch.isEmpty()) return
-        if (revision.get() != runRevision || maintenance.get() > 0) { discardBuffer(); return }
-        val stored = try { CrawlInbox.write(this, batch) } catch (_: Exception) { false }
-        synchronized(buffer) {
-            if (buffer.size >= batch.size) buffer.subList(0, batch.size).clear() else buffer.clear()
-            batch.forEach {
-                buffered.remove(it.first.hash)
-                bufferChars -= it.first.title.length + it.first.files.length + 128
-            }
-            if (bufferChars < 0 || buffer.isEmpty()) bufferChars = buffer.sumOf { it.first.title.length + it.first.files.length + 128 }
-        }
-        if (stored) CrawlerState.heldThisRun += batch.size
-        else { CrawlerState.skippedThisRun += batch.size; signal() }
-    }
     @Suppress("DEPRECATION")
     private fun acquireLocks() {
         if (wake == null) wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DHTCrawlerPro:crawl").apply { setReferenceCounted(false) }

@@ -74,7 +74,7 @@ object SearchIndexer {
         if (!running.compareAndSet(false, true)) return
         Thread {
             try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); var more = true; var n = 0
-                while (more && CatalogueKey.isCurrent(db.session)) { more = try { db.indexStep() } catch (_: Exception) { Thread.sleep(5000); true }; if (++n % 4 == 0 || !more) listener?.invoke(); Thread.sleep(40) }
+                while (more && Catalogue.isCurrent(db.session)) { more = try { db.indexStep() } catch (_: Exception) { Thread.sleep(5000); true }; if (++n % 4 == 0 || !more) listener?.invoke(); Thread.sleep(40) }
             } catch (_: InterruptedException) { } finally { running.set(false) }
         }.apply { name = "search-index"; isDaemon = true }.start()
     }
@@ -92,7 +92,7 @@ object SearchAlerts {
     }
     @Synchronized fun check(c:Context,force:Boolean=false){
         val now=android.os.SystemClock.elapsedRealtime()
-        if(!CatalogueKey.isOpen || !force && lastCheck!=0L && now-lastCheck<20_000L)return
+        if(!force && lastCheck!=0L && now-lastCheck<20_000L)return
         lastCheck=now
         try {
             val db=Catalogue.get(c)
@@ -103,11 +103,11 @@ object SearchAlerts {
             val nm=c.getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(NotificationChannel(CHANNEL,"Saved-search alerts",NotificationManager.IMPORTANCE_DEFAULT))
             for(p in alerts){
-                if(!CatalogueKey.isCurrent(db.session))return
+                if(!Catalogue.isCurrent(db.session))return
                 val (fresh,total)=db.collectAlerts(p,blocked,allowed)
                 if(fresh==0 && p.pending==total)continue
                 synchronized(Presets){
-                    if(!CatalogueKey.isCurrent(db.session))return
+                    if(!Catalogue.isCurrent(db.session))return
                     val current=Presets.read(c).firstOrNull{it.token==p.token && it.alert}?:return@synchronized
                     Presets.update(c,current.name){it.copy(pending=total)}
                     if(total<=0)return@synchronized
@@ -118,7 +118,7 @@ object SearchAlerts {
                         .setContentTitle("Saved search").setContentText("Open the app to view new matches.")
                         .setVisibility(Notification.VISIBILITY_SECRET).setContentIntent(open).setAutoCancel(true)
                         .setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_RECOMMENDATION).build()
-                    if(CatalogueKey.isCurrent(db.session))runCatching{nm.notify(p.token,1,notice)}
+                    if(Catalogue.isCurrent(db.session))runCatching{nm.notify(p.token,1,notice)}
                 }
             }
         }catch(_:Exception){lastCheck=0L}

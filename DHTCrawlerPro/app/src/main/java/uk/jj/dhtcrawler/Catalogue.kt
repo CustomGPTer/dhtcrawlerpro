@@ -24,39 +24,46 @@ data class Entry @JvmOverloads constructor(val hash: String, val title: String, 
 }
 
 /**
- * The catalogue database (Pro): always encrypted with SQLCipher (AES-256) using the key from [CatalogueKey].
+ * The catalogue database (Pro): a plain SQLite file in the app's private storage, so crawling and searching
+ * run at full speed. The optional password locks the app's screens; it does not encrypt the catalogue.
  * Built for 500,000+ entries: counts are kept in memory instead of re-counted, and the crawler's
- * clear-out uses its own index.
+ * clear-out uses its own index. Catalogues from 1.0.7 and earlier are converted by [CatalogueUpgrade].
  */
-class Catalogue private constructor(context: Context, key: String) : SQLiteOpenHelper(context, "catalogue.db", key, null, 6, 0,
+class Catalogue private constructor(context: Context) : SQLiteOpenHelper(context, FILE, "", null, 6, 0,
     net.zetetic.database.DatabaseErrorHandler { _, _ ->
         throw IllegalStateException("Unable to read the existing database. It has been preserved.")
     }, null, true) {
-    val session = CatalogueKey.generation
-    private fun live() { if (!CatalogueKey.isCurrent(session)) throw CatalogueKey.Locked() }
+    val session = generation
+    private fun live() { if (!isCurrent(session)) throw CatalogueKey.Locked() }
     override val readableDatabase: SQLiteDatabase @Synchronized get() { live(); return super.readableDatabase }
     override val writableDatabase: SQLiteDatabase @Synchronized get() { live(); return super.writableDatabase }
     companion object {
+        /** The plain catalogue. The encrypted file from 1.0.7 and earlier was "catalogue.db". */
+        const val FILE = "index.db"
         @Volatile private var shared: Catalogue? = null
+        /** Raised whenever the shared helper is closed (erase, restore, reset), so stale workers stop. */
+        @Volatile var generation: Long = 1L
+            private set
+        fun isCurrent(session: Long): Boolean = session == generation && !CatalogueKey.erasingNow
         /** One helper per process so the activity and the crawler service share a single connection pool. */
-        fun get(context: Context): Catalogue = synchronized(CatalogueKey) {
-            shared?.takeIf { CatalogueKey.isCurrent(it.session) } ?: run {
-                val key = CatalogueKey.sqlKey(context.applicationContext)
-                synchronized(this) {
-                    loadNative()
-                    Catalogue(context.applicationContext, key).also { shared = it }
-                }
+        fun get(context: Context): Catalogue = synchronized(this) {
+            shared?.takeIf { isCurrent(it.session) } ?: run {
+                val app = context.applicationContext
+                if (CatalogueKey.erasingNow) throw CatalogueKey.Locked()
+                if (CatalogueUpgrade.blocksOpening(app)) throw CatalogueUpgrade.Pending()
+                loadNative()
+                Catalogue(app).also { shared = it }
             }
         }
-        /** Closes the database; the next [get] opens it again with the key (or throws while locked). */
-        fun closeShared() = synchronized(this) { shared?.let { try { it.close() } catch (_: Exception) { } }; shared = null }
+        /** Closes the database; the next [get] opens it again. */
+        fun closeShared() = synchronized(this) { generation++; shared?.let { try { it.close() } catch (_: Exception) { } }; shared = null }
         @Volatile private var nativeLoaded = false
-        private fun loadNative() { if (!nativeLoaded) { System.loadLibrary("sqlcipher"); nativeLoaded = true } }
+        fun loadNative() { if (!nativeLoaded) { System.loadLibrary("sqlcipher"); nativeLoaded = true } }
         /** Columns for lists: file names are trimmed so a page of results stays small in memory. */
         private const val LIST_COLS = "hash,title,size,substr(files,1,20000) AS files,category,added,favourite,checked,peers,seeds,source,title_en,opened,junk,gkey,is_private,CASE WHEN file_count<0 AND length(files)>20000 THEN 1+length(files)-length(replace(files,char(10),'')) ELSE file_count END AS file_count,last_attempt"
     }
     @Volatile private var ready: Boolean? = null
-    override fun onConfigure(db: SQLiteDatabase) { try { db.rawQuery("PRAGMA cache_size=-16000", null).close() } catch (_: Exception) { } }
+    override fun onConfigure(db: SQLiteDatabase) { for (sql in listOf("PRAGMA cache_size=-16000", "PRAGMA synchronous=NORMAL", "PRAGMA busy_timeout=10000")) try { db.rawQuery(sql, null).use { it.moveToFirst() } } catch (_: Exception) { } }
 
     // ---- counts kept in memory (a full COUNT(*) over 500,000 rows every refresh would be wasteful)
     @Volatile private var total = -1L

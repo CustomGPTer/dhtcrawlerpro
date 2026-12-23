@@ -163,7 +163,7 @@ object TranslationWorker {
     private fun run(c: Context) {
         val db = Catalogue.get(c)
         // 1. Label new entries with their language (fast, no engine needed).
-        while (CatalogueKey.isCurrent(db.session) && TranslationSettings.enabled(c)) {
+        while (Catalogue.isCurrent(db.session) && TranslationSettings.enabled(c)) {
             val rows = db.unlabelled(500); if (rows.isEmpty()) break
             db.setLanguages(rows.map { it.first to TitleScript.detect(it.second) })
         }
@@ -172,7 +172,7 @@ object TranslationWorker {
             if (!TranslationSettings.enabled(c)) break
             var handle = 0L
             try {
-                while (CatalogueKey.isCurrent(db.session) && TranslationSettings.enabled(c) && TranslationPacks.installed(c, lang)) {
+                while (Catalogue.isCurrent(db.session) && TranslationSettings.enabled(c) && TranslationPacks.installed(c, lang)) {
                     if (paused(c)) { status = "Translation waits for Battery Saver to end or for charging."; return }
                     val rows = db.untranslated(lang, BATCH); if (rows.isEmpty()) break
                     if (handle == 0L) {
@@ -188,7 +188,7 @@ object TranslationWorker {
                     translatedThisRun += rows.size
                     status = String.format(Locale.UK, "Translating %s titles · %,d done", TranslationPacks.pack(lang).label, translatedThisRun)
                 }
-            } finally { if (handle != 0L) NativeTranslator.free(handle); if (CatalogueKey.isCurrent(db.session)) SearchAlerts.check(c,true) }
+            } finally { if (handle != 0L) NativeTranslator.free(handle); if (Catalogue.isCurrent(db.session)) SearchAlerts.check(c,true) }
         }
         status = ""
     }

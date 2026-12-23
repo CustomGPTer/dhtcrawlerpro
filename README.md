@@ -2,7 +2,7 @@
 
 <h1 align="center">DHT Crawler Pro</h1>
 
-<p align="center"><b>DHT Crawler with Ultra speed and an encrypted catalogue.</b><br>A free Android app. No adverts, no tracking.</p>
+<p align="center"><b>DHT Crawler with Ultra speed, room for 500,000 entries and an app lock.</b><br>A free Android app. No adverts, no tracking.</p>
 
 <p align="center"><a href="https://torusapps.com/dhtcrawlerpro/"><b>Download DHT Crawler Pro APK</b></a> &nbsp;·&nbsp; <a href="https://torusapps.com/apps/">All Torus apps</a> &nbsp;·&nbsp; <a href="https://torusapps.com/dhtcrawlerpro/privacy/">Privacy policy</a></p>
 
@@ -33,25 +33,23 @@ Without a `keystore.properties` file the build is left unsigned. The last line c
 
 ## Security and privacy at a glance
 
-- **Always encrypted.** The whole catalogue is encrypted with SQLCipher (AES-256), whether you set a password or not.
-- **Key sealed in your phone's security chip.** If the catalogue file is copied off the phone, it can't be opened.
+- **Private storage.** The catalogue stays in the app's private storage, which other apps can't read, and is covered by your phone's own encryption. It is not encrypted by the app, so crawling and searching run at full speed.
 - **Vault-strength password.** Optional, checked with Argon2id, with growing waits after wrong guesses, an optional erase after 10, and fingerprint or face unlock.
 - **Encrypted connections only.** Unencrypted (http://) traffic is blocked, and there's an optional VPN-only mode.
-- **Locked means locked.** While the app is locked, the catalogue key is cleared from memory. Anything the crawler finds is encrypted before it is saved and can't be read until you unlock.
+- **Lock without stopping.** The password locks the app's screens; the crawler keeps saving finds while the app is open, closed or locked.
 - **Passphrase-encrypted backups.** Move your catalogue to another phone without exposing it.
 - **Checked, not claimed.** No adverts, no trackers, no analytics, no account. The [X-ray on torusapps.com](https://torusapps.com/dhtcrawlerpro/) gives DHT Crawler Pro a privacy score of 97 (Excellent).
 
 ## About DHT Crawler Pro
 
-Everything in DHT Crawler, plus an Ultra crawler speed, room for 500,000 entries that clears out dead ones first, and a catalogue that is always encrypted, with an optional password protected like the Torus File Manager vault.
+Everything in DHT Crawler, plus an Ultra crawler speed, room for 500,000 entries that clears out dead ones first, and an optional password lock checked like the Torus File Manager vault.
 
 ### Pro
 
 - **Ultra speed:** A fifth speed above Extra fast: up to 600 DHT queries a second and 96 torrents' details fetched at once. It can use several GB a day, so by default it runs only on Wi-Fi while charging and drops to Extra fast at other times.
 - **Room for 500,000:** The storage limit starts at 500,000 entries. When it is full, dead entries (no seeds reported) go first, oldest first. Favourites, your own imports and matches for saved searches with search words are kept.
-- **Always encrypted:** The whole catalogue is encrypted with SQLCipher (AES-256). Its key is sealed in your phone's security chip, so the catalogue can't be read if it is copied off the phone.
-- **Optional password:** Off until you turn it on. Checked with Argon2id like the Torus File Manager vault, with growing waits after wrong guesses, an optional erase after 10, and fingerprint or face unlock.
-- **Keeps crawling while locked:** With a password set, the crawler carries on while the app is locked. New finds are encrypted on the phone straight away with a key only your password or fingerprint can open, and join your catalogue when you next unlock. The catalogue key is cleared from memory while locked.
+- **Optional password lock:** Off until you turn it on. Checked with Argon2id like the Torus File Manager vault, with growing waits after wrong guesses, an optional erase after 10, and fingerprint or face unlock.
+- **Keeps crawling while locked:** The crawler carries on whether the app is open, closed or locked, and saves straight into your catalogue.
 - **Searches more of the DHT:** The DHT nodes slider goes up to 100,000, so Ultra has more of the network to sample.
 
 ### Finding

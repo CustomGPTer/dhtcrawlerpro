@@ -14,10 +14,10 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * The Android sandbox and backup exclusions remain in place. Sensitive fields
- * are protected separately with a key derived from the open catalogue key.
- * Callers never retain that key between operations or read plaintext fallback
- * values after migration. Lock ordering is CatalogueKey then SharedPreferences.
+ * Search history, named searches and keyword lists. From 1.0.8 these are plain private settings, like the
+ * catalogue, so the crawler can apply blocked keywords while the app is locked. 1.0.7 kept them encrypted
+ * with a key derived from the catalogue key; [unprotect] converts them at the first unlock.
+ * The Android sandbox and backup exclusions remain in place.
  */
 object SecureSearchPrefs {
     private val names = setOf("history", "presets", "blocked", "allowed")
@@ -53,22 +53,19 @@ object SecureSearchPrefs {
         try { return clear.toString(Charsets.UTF_8) } finally { clear.fill(0) }
     }
 
-    /** One atomic preferences file replacement, before the session is published. */
-    internal fun migrate(c: Context, root: ByteArray) {
+    /** Converts search settings protected by 1.0.7 and earlier back to plain settings. One atomic commit. */
+    internal fun unprotect(c: Context, root: ByteArray) {
         val p = prefs(c)
         var edit: SharedPreferences.Editor? = null
         for (name in names) {
-            val old = p.getString(name, null)
-            val encoded = p.getString(prefix + name, null)
-            val current = encoded?.let { decode(root, name, it) }
-            if (old == null) continue
-            if (current != null && current != old) throw IOException("Search settings conflict. No changes were made.")
+            val encoded = p.getString(prefix + name, null) ?: continue
+            val clear = decode(root, name, encoded)
             if (edit == null) edit = p.edit()
-            val protected = encoded ?: encode(root, name, old)
-            check(decode(root, name, protected) == old)
-            edit.putString(prefix + name, protected).remove(name)
+            // A plain value written since (never by 1.0.7) wins; otherwise restore the protected one.
+            if (!p.contains(name)) edit.putString(name, clear)
+            edit.remove(prefix + name)
         }
-        if (edit?.commit() == false) throw IOException("Unable to protect search settings. Check free storage and retry.")
+        if (edit?.commit() == false) throw IOException("Unable to update search settings. Check free storage and retry.")
     }
 
     internal fun hasProtectedData(c:Context):Boolean = names.any { prefs(c).contains(prefix + it) }
@@ -78,26 +75,26 @@ object SecureSearchPrefs {
         for (name in names) e.remove(name).remove(prefix + name)
         return e.commit() && names.none { p.contains(it) || p.contains(prefix + it) }
     }
-    fun get(c:Context, key:String, default:String=""):String = synchronized(CatalogueKey) {
+    /** Plain values once [unprotect] has run. Before that (1.0.7 data, app locked) protected values need the key. */
+    fun get(c:Context, key:String, default:String=""):String {
         requireName(key)
-        val root = CatalogueKey.keyForWrapping()
-        try {
-            prefs(c).getString(prefix + key, null)?.let { decode(root, key, it) } ?: default
-        } finally { root.fill(0) }
+        val p = prefs(c)
+        p.getString(key, null)?.let { return it }
+        if (!p.contains(prefix + key)) return default
+        synchronized(CatalogueKey) {
+            val root = CatalogueKey.keyForWrapping()
+            try { return decode(root, key, p.getString(prefix + key, null) ?: return default) } finally { root.fill(0) }
+        }
     }
     fun put(c: Context, key: String, value: String?) = update(c, mapOf(key to value))
-    fun update(c:Context, values:Map<String,String?>) = synchronized(CatalogueKey) {
-        val root = CatalogueKey.keyForWrapping()
-        try {
-            val e = prefs(c).edit()
-            for ((key,value) in values) {
-                requireName(key)
-                if (value == null) e.remove(prefix + key)
-                else e.putString(prefix + key, encode(root, key, value))
-                e.remove(key)
-            }
-            // Apply follows SharedPreferences' ordered write queue and precedes a later erase commit.
-            e.apply()
-        } finally { root.fill(0) }
+    fun update(c:Context, values:Map<String,String?>) {
+        val e = prefs(c).edit()
+        for ((key,value) in values) {
+            requireName(key)
+            if (value == null) e.remove(key) else e.putString(key, value)
+            e.remove(prefix + key)
+        }
+        // Apply follows SharedPreferences' ordered write queue and precedes a later erase commit.
+        e.apply()
     }
 }

@@ -113,7 +113,7 @@ class CatalogueGuard(private val file: File, private val elapsed: () -> Long, pr
  * associated data is the header.
  */
 object CatalogueKey {
-    class Locked : IllegalStateException("The catalogue is locked.")
+    open class Locked(message: String = "The catalogue is locked.") : IllegalStateException(message)
     class KeyLost(cause: Throwable?) : IllegalStateException("The catalogue key or protected settings cannot be read right now. Retry before considering a reset.", cause)
     class EraseFailed : IllegalStateException("The erase could not be verified. The catalogue is locked. Retry cleanup before creating a new one.")
     class WrongPassword(val waitMs: Long) : IllegalArgumentException(if (waitMs > 0) "Incorrect password. Too many wrong passwords: try again in ${CatalogueGuard.describe(waitMs)}." else "Incorrect password.")
@@ -140,17 +140,17 @@ object CatalogueKey {
     val isOpen get() = dek != null
 
     private fun eraseMarker(c: Context) = File(c.filesDir, "catalogue-erasing")
-    private fun databaseFiles(c:Context):List<File> {
-        val db = c.getDatabasePath("catalogue.db")
-        return listOf("", "-wal", "-shm", "-journal").map { File(db.path + it) }
-    }
+    /** The encrypted catalogue from 1.0.7 and earlier. A key is needed only to convert it. */
+    internal fun legacyFiles(c:Context):List<File> = CatalogueUpgrade.family(c.getDatabasePath(CatalogueUpgrade.LEGACY))
+    private fun databaseFiles(c:Context):List<File> = legacyFiles(c) +
+        CatalogueUpgrade.family(c.getDatabasePath(Catalogue.FILE)) + CatalogueUpgrade.family(c.getDatabasePath(CatalogueUpgrade.TEMP))
     private fun readFile(c: Context): ByteArray? {
         try {
             if (erasing || eraseMarker(c).exists()) throw KeyLost(null)
             val f = file(c)
             if (!f.isFile) {
                 // A missing key is never permission to destroy data or make a replacement key.
-                if (f.exists() || databaseFiles(c).any { it.exists() } || SecureSearchPrefs.hasProtectedData(c)) throw KeyLost(null)
+                if (f.exists() || legacyFiles(c).any { it.exists() } || SecureSearchPrefs.hasProtectedData(c)) throw KeyLost(null)
                 return null
             }
             if (f.length() !in 38L..4096L) throw KeyLost(null)
@@ -175,6 +175,7 @@ object CatalogueKey {
     // Long password operations are serialised separately. Session checks are deliberately lock-free.
     private val credentials = Any()
     @Volatile private var erasing = false
+    val erasingNow get() = erasing
     @Volatile var generation: Long = 0L
         private set
     @Volatile var uiLocked: Boolean = true
@@ -189,7 +190,7 @@ object CatalogueKey {
     private fun openSession(c: Context, k: ByteArray, locked: Boolean) {
         require(k.size == 32)
         try {
-            SecureSearchPrefs.migrate(c, k)
+            SecureSearchPrefs.unprotect(c, k)
             dek?.fill(0)
             dek = k.clone()
             uiLocked = locked
@@ -250,7 +251,7 @@ object CatalogueKey {
         if (challenge != request) return
         challenge = null
         ticket = null
-        if (uiLocked && !CrawlerState.crawling) closeSession()
+        if (uiLocked) closeSession()
     }
     @Synchronized private fun issue(c:Context, request:String, k:ByteArray):Intent {
         if (request != challenge || erasing || ticket != null) throw Locked()
@@ -326,27 +327,24 @@ object CatalogueKey {
         } } finally { k.fill(0) }
     }
 
-    /** Invalidate stale workers before the shared connection is released. */
+    /** Forgets the key. The catalogue is not encrypted, so it stays open for the crawler; the screens lock. */
     private fun closeSession() {
         if (dek == null) return
         ++generation
         dek?.fill(0)
         dek = null
-        Catalogue.closeShared()
     }
-    @Synchronized fun lock(c: Context, crawlerRunning: Boolean) {
+    @Suppress("UNUSED_PARAMETER")
+    @Synchronized fun lock(c: Context, crawlerRunning: Boolean = false) {
         if (!passwordOn(c) || erasing) return
         uiLocked = true
         challenge = null
         ticket = null
-        if (!crawlerRunning || !CrawlerState.crawling) closeSession()
+        closeSession()
     }
-    /** Called after the final flush. A newly started crawler keeps its own live session. */
-    @Synchronized fun crawlerStopped(c:Context, paused:Boolean = false) {
-        if (erasing || !uiLocked || !passwordOn(c)) return
-        if (CrawlerService.alive && (!paused || CrawlerState.crawling)) return
-        if (ticket == null) closeSession()
-    }
+    /** The crawler never needs the key, so stopping it changes nothing here. */
+    @Suppress("UNUSED_PARAMETER")
+    fun crawlerStopped(c:Context, paused:Boolean = false) { }
     private fun deleteChecked(f: File) = !f.exists() || (f.delete() && !f.exists())
 
     /** Destructive only after explicit reset confirmation or the opt-in wrong-password limit.
@@ -370,6 +368,7 @@ object CatalogueKey {
             step { CrawlerService.discardAndStop(c); true }
             step { onErase(c); true }
             step { synchronized(this) { closeSession() }; true }
+            step { Catalogue.closeShared(); true }
             step { CrawlInbox.erase(c) }
             step { Exporter.cleanup(c) }
             step { SecureSearchPrefs.erase(c) }

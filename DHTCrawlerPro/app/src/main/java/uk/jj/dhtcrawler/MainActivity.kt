@@ -89,12 +89,19 @@ class MainActivity : Activity() {
         if(::root.isInitialized){root.visibility=View.INVISIBLE;root.removeAllViews()}
         if(::content.isInitialized)content.removeAllViews()
     }
+    private fun upgradeFailed(message:String){
+        if(isFinishing||isDestroyed)return
+        root.visibility=View.INVISIBLE
+        dialogBuilder().setTitle("Update not finished").setMessage("$message\n\nYour catalogue has not been changed.")
+            .setCancelable(false).setNegativeButton("Close app"){_,_->finishAndRemoveTask()}
+            .setPositiveButton("Retry"){_,_->showAfterOpening()}.show()
+    }
     private fun keyLost(){
         if(keyLostShown||isFinishing||isDestroyed)return
         keyLostShown=true
         root.visibility=View.INVISIBLE
         dialogBuilder().setTitle("Could not open the catalogue")
-            .setMessage("The key, protected settings or database could not be read. Your files have been kept. Check free storage and unlock your phone, then retry. You can restore an encrypted backup from Settings after resetting.")
+            .setMessage("The key, protected settings or database could not be read. Your files have been kept. Check free storage and unlock your phone, then retry. You can restore a backup from Settings after resetting.")
             .setCancelable(false).setNegativeButton("Close app"){_,_->finishAndRemoveTask()}
             .setPositiveButton("Retry"){_,_->keyLostShown=false;showAfterOpening()}
             .setNeutralButton("Reset…"){_,_->
@@ -130,10 +137,18 @@ class MainActivity : Activity() {
         if(!loaded||!foreground||isFinishing||isDestroyed||preparing||keyLostShown||unlockInProgress)return
         if(lockDue()){launchUnlock();return}
         stoppedAt=0
-        if(!CatalogueKey.isCurrent(readySession)){
+        if(!Catalogue.isCurrent(readySession)){
             preparing=true
+            val upgrading=CatalogueUpgrade.needed(this)
+            val upgradeLine=if(upgrading)text("Updating your catalogue…",15,white) else null
+            val upgradeDialog=upgradeLine?.let{line->val p=col(22);p.addView(ProgressBar(this).apply{isIndeterminate=true},LinearLayout.LayoutParams(dp(40),dp(40)).apply{gravity=Gravity.CENTER_HORIZONTAL});add(p,line);dialogBuilder().setTitle("One-time update").setView(p).setCancelable(false).create().also{it.show()}}
             listExecutor.execute{
+                var upgradeError:String?=null
+                var heldAdded=0
                 val generation=try{
+                    // The key is still made and kept for the password lock, even though the catalogue is not encrypted.
+                    if(!CatalogueKey.passwordOn(this))CatalogueKey.ensure(this).fill(0)
+                    if(upgrading)try{heldAdded=CatalogueUpgrade.run(this){msg->runOnUiThread{upgradeLine?.text=msg}}}catch(e:CatalogueKey.Locked){throw e}catch(e:Exception){upgradeError=(e as? java.io.IOException)?.message?:"The catalogue could not be updated. Check free storage and try again.";throw e}
                     val opened=db
                     opened.ftsReady() // Opens and migrates on a worker before rendering anything.
                     Presets.read(this)
@@ -141,9 +156,12 @@ class MainActivity : Activity() {
                 }catch(_:Exception){null}
                 runOnUiThread{
                     preparing=false
+                    if(upgradeDialog?.isShowing==true)upgradeDialog.dismiss()
                     if(!foreground||isFinishing||isDestroyed)return@runOnUiThread
                     if(lockDue()){launchUnlock();return@runOnUiThread}
+                    upgradeError?.let{msg->upgradeFailed(msg);return@runOnUiThread}
                     if(generation==null){keyLost();return@runOnUiThread}
+                    if(heldAdded>0)toast(String.format(Locale.UK,"Added %,d entries found while the app was locked",heldAdded))
                     readySession=generation
                     refreshAfterUnlock=true
                     showAfterOpening()
@@ -162,8 +180,7 @@ class MainActivity : Activity() {
         }
         SearchIndexer.kick(this)
         TranslationWorker.kick(this)
-        listExecutor.execute{if(CatalogueKey.isCurrent(opened.session))SearchAlerts.check(applicationContext,true)}
-        mergeHeld()
+        listExecutor.execute{if(Catalogue.isCurrent(opened.session))SearchAlerts.check(applicationContext,true)}
         if(!prefs.getBoolean("onboard",false)){onboarding();return}
         incomingAlert?.let{token->incomingAlert=null;openPreset(token);refreshAfterUnlock=true}
         if(pendingDocument!=null||refreshAfterUnlock||(!fileJob&&dialogs.none{it.isShowing})){
@@ -348,7 +365,7 @@ class MainActivity : Activity() {
             .setMessage("This one-off request shares the selected infohash with the public DHT. No peer addresses are saved. $notice")
             .setNegativeButton("Cancel",null).setPositiveButton("Check"){_,_->if(publicEntry(e)!=null)checkAvailability(e,vpn)}.show()
     }
-    private fun checkAvailability(e:Entry,vpn:Boolean){val opened=db;val cancel=java.util.concurrent.atomic.AtomicBoolean(false);activeCheck=cancel;val p=col(20);p.addView(ProgressBar(this).apply{isIndeterminate=true},LinearLayout.LayoutParams(dp(40),dp(40)).apply{gravity=Gravity.CENTER_HORIZONTAL});add(p,text("Checking reported availability…",15,white));add(p,text("Only this selected infohash is being checked.",13,muted));val d=dialogBuilder().setView(p).setTitle("DHT availability").setNegativeButton("Cancel"){_,_->AndroidDht.cancel(cancel)}.create();d.setOnCancelListener{AndroidDht.cancel(cancel)};d.show();Thread{try{if(opened.get(e.hash)?.privateTorrent!=false)error("Public check unavailable.");val result=AndroidDht.lookup(this,e.hash,cancel,vpn);if(!cancel.get()&&CatalogueKey.isCurrent(opened.session)){opened.recordAvailability(e.hash,result);runOnUiThread{if(!isFinishing&&!isDestroyed&&foreground&&!lockDue()&&!cancel.get()){d.dismiss();screen();toast(if(result.replies==0||(result.peers<0&&result.seeds<0))"No new availability data. Any previous report was kept." else "Availability report updated.")}}}}catch(ex:Exception){runOnUiThread{if(!cancel.get()&&!isFinishing&&!isDestroyed){d.dismiss();toast(ex.message?:"Availability check failed.")}}}finally{runOnUiThread{if(activeCheck===cancel)activeCheck=null;if(d.isShowing)d.dismiss()}}}.start()}
+    private fun checkAvailability(e:Entry,vpn:Boolean){val opened=db;val cancel=java.util.concurrent.atomic.AtomicBoolean(false);activeCheck=cancel;val p=col(20);p.addView(ProgressBar(this).apply{isIndeterminate=true},LinearLayout.LayoutParams(dp(40),dp(40)).apply{gravity=Gravity.CENTER_HORIZONTAL});add(p,text("Checking reported availability…",15,white));add(p,text("Only this selected infohash is being checked.",13,muted));val d=dialogBuilder().setView(p).setTitle("DHT availability").setNegativeButton("Cancel"){_,_->AndroidDht.cancel(cancel)}.create();d.setOnCancelListener{AndroidDht.cancel(cancel)};d.show();Thread{try{if(opened.get(e.hash)?.privateTorrent!=false)error("Public check unavailable.");val result=AndroidDht.lookup(this,e.hash,cancel,vpn);if(!cancel.get()&&Catalogue.isCurrent(opened.session)){opened.recordAvailability(e.hash,result);runOnUiThread{if(!isFinishing&&!isDestroyed&&foreground&&!lockDue()&&!cancel.get()){d.dismiss();screen();toast(if(result.replies==0||(result.peers<0&&result.seeds<0))"No new availability data. Any previous report was kept." else "Availability report updated.")}}}}catch(ex:Exception){runOnUiThread{if(!cancel.get()&&!isFinishing&&!isDestroyed){d.dismiss();toast(ex.message?:"Availability check failed.")}}}finally{runOnUiThread{if(activeCheck===cancel)activeCheck=null;if(d.isShowing)d.dismiss()}}}.start()}
     private fun availableClients():List<Pair<String,String>>{val intent=Intent(Intent.ACTION_VIEW,Uri.parse("magnet:?xt=urn:btih:0000000000000000000000000000000000000000"));return packageManager.queryIntentActivities(intent,0).map{it.activityInfo.packageName to it.loadLabel(packageManager).toString()}.distinctBy{it.first}.sortedBy{it.second.lowercase(Locale.ROOT)}}
     private fun openMagnet(original:Entry,forceChooser:Boolean=false){val e=publicEntry(original)?:return;val clients=availableClients();if(clients.isEmpty()){toast("Install a compatible torrent client first.");return};val intent=Intent(Intent.ACTION_VIEW,Uri.parse(magnet(e)));val preferred=prefs.getString("preferredClient","").orEmpty();try{if(!forceChooser&&clients.any{it.first==preferred})startActivity(intent.setPackage(preferred))else startActivity(Intent.createChooser(intent,"Open torrent client"))}catch(_:ActivityNotFoundException){toast("Selected torrent client is no longer available.")}}
     private fun chooseClient(){val clients=availableClients();val labels=listOf("Always ask")+clients.map{it.second};dialogBuilder().setTitle("Preferred torrent client").setItems(labels.toTypedArray()){_,i->prefs.edit().putString("preferredClient",if(i==0)"" else clients[i-1].first).apply();screen()}.setNegativeButton("Cancel",null).show()}
@@ -451,12 +468,12 @@ class MainActivity : Activity() {
                             override fun write(b:ByteArray,off:Int,len:Int)=buf.write(b,off,len)
                         }
                         val count=BackupCodec.writeStream(target,pass,settings,cancel){visit->opened.forEachEntry(visit)}
-                        if(cancel.get()||!CatalogueKey.isCurrent(opened.session))throw java.util.concurrent.CancellationException()
+                        if(cancel.get()||!Catalogue.isCurrent(opened.session))throw java.util.concurrent.CancellationException()
                         buf.seek(0)
                         contentResolver.openOutputStream(uri,"wt")?.use{out->
                             val chunk=ByteArray(131072)
                             while(true){
-                                if(cancel.get()||!CatalogueKey.isCurrent(opened.session))throw java.util.concurrent.CancellationException()
+                                if(cancel.get()||!Catalogue.isCurrent(opened.session))throw java.util.concurrent.CancellationException()
                                 val len=buf.read(chunk)
                                 if(len<0)break
                                 out.write(chunk,0,len)
@@ -500,7 +517,7 @@ class MainActivity : Activity() {
             in BackupCodec.stringPrefs->editor.putString(key,value)
         }
         synchronized(CatalogueKey){
-            check(CatalogueKey.isCurrent(opened.session))
+            check(Catalogue.isCurrent(opened.session))
             SecureSearchPrefs.update(this,values)
             check(editor.commit()){ "Entries restored. Settings could not be confirmed. Check free space and retry." }
         }
@@ -547,19 +564,19 @@ class MainActivity : Activity() {
     private fun configurePassword(){
         if(fileJob){toast("Wait for the current operation first.");return};val changing=pinStore.enabled;val form=col(12)
         val old=passwordField("Current password");val pw=passwordField("New password (at least ${CatalogueKey.MIN_PASSWORD} characters)");val confirm=passwordField("Confirm new password");if(changing)form.addView(pwBox(old));add(form,pwBox(pw),if(changing)8 else 0);add(form,pwBox(confirm))
-        val d=dialogBuilder().setTitle(if(changing)"Change password" else "Turn on password").setMessage("Your catalogue is already encrypted and tied to this phone. A password adds a lock: nothing in the catalogue can be read until it is entered. It is checked with Argon2id, and wrong guesses make you wait longer each time.\n\nUse a long, unique passphrase. It can't be recovered: if you forget it and can't use fingerprint or face unlock, the catalogue is lost.").setView(form).setNegativeButton("Cancel",null).setPositiveButton("Save",null).create()
+        val d=dialogBuilder().setTitle(if(changing)"Change password" else "Turn on password").setMessage("A password locks the app: the catalogue, searches and settings can't be opened until it is entered. It is checked with Argon2id, and wrong guesses make you wait longer each time. The crawler keeps running while the app is locked.\n\nUse a long, unique passphrase. It can't be recovered: if you forget it and can't use fingerprint or face unlock, the only way back in is to reset the app, which erases the catalogue.").setView(form).setNegativeButton("Cancel",null).setPositiveButton("Save",null).create()
         d.setOnShowListener{d.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{val a=chars(pw);val b=chars(confirm);if(a.size<CatalogueKey.MIN_PASSWORD||!a.contentEquals(b)){pw.error="Enter matching passwords of at least ${CatalogueKey.MIN_PASSWORD} characters";a.fill('\u0000');b.fill('\u0000');return@setOnClickListener};b.fill('\u0000');val o=chars(old);old.text.clear();pw.text.clear();confirm.text.clear();d.dismiss()
-            runTask(if(changing)"Changing your password" else "Protecting your catalogue",{_->try{if(changing)CatalogueKey.changePassword(this,o,a) else{CatalogueKey.setPassword(this,a);runCatching{CrawlInbox.ensureKeys(this)}};null}catch(e:CatalogueGuard.Erased){throw e}catch(e:CatalogueKey.EraseFailed){throw e}catch(e:Exception){e.message?:"Unable to save the password"}finally{a.fill('\u0000');o.fill('\u0000')}},false){err->if(err!=null)toast(err) else {unlocked=true;updateSecureFlag();toast(if(changing)"Password changed" else "Password turned on");if(!changing&&LockStore.biometricAvailable(this))offerBiometrics()};screen()}}}
+            runTask(if(changing)"Changing your password" else "Turning on the password",{_->try{if(changing)CatalogueKey.changePassword(this,o,a) else{CatalogueKey.setPassword(this,a);runCatching{CrawlInbox.ensureKeys(this)}};null}catch(e:CatalogueGuard.Erased){throw e}catch(e:CatalogueKey.EraseFailed){throw e}catch(e:Exception){e.message?:"Unable to save the password"}finally{a.fill('\u0000');o.fill('\u0000')}},false){err->if(err!=null)toast(err) else {unlocked=true;updateSecureFlag();toast(if(changing)"Password changed" else "Password turned on");if(!changing&&LockStore.biometricAvailable(this))offerBiometrics()};screen()}}}
         d.setOnDismissListener{old.text.clear();pw.text.clear();confirm.text.clear()};d.show()
     }
     private fun offerBiometrics(){dialogBuilder().setTitle("Use fingerprint or face too?").setMessage("You can unlock with your fingerprint or face instead of typing the password. Your password still works, and is needed if a new fingerprint or face is added to the phone.").setNegativeButton("Not now",null).setPositiveButton("Turn on"){_,_->CatalogueBiometrics.enroll(this){e->toast(e?:"Fingerprint or face unlock turned on");screen()}}.show()}
     private fun removePassword(){
         val form=col(12);val cur=passwordField("Current password");form.addView(pwBox(cur))
-        val d=dialogBuilder().setTitle("Turn off password?").setMessage("Your catalogue stays encrypted and tied to this phone, but anyone using your unlocked phone will be able to open it.").setView(form).setNegativeButton("Cancel",null).setPositiveButton("Turn off",null).create()
+        val d=dialogBuilder().setTitle("Turn off password?").setMessage("Anyone using your unlocked phone will be able to open the app and your catalogue.").setView(form).setNegativeButton("Cancel",null).setPositiveButton("Turn off",null).create()
         d.setOnShowListener{d.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{val c=chars(cur);cur.text.clear();d.dismiss();runTask("Checking your password",{_->try{CatalogueKey.removePassword(this,c);null}catch(e:CatalogueGuard.Erased){throw e}catch(e:CatalogueKey.EraseFailed){throw e}catch(e:Exception){e.message?:"Incorrect password."}finally{c.fill('\u0000')}},false){err->if(err!=null)toast(err) else {unlocked=true;updateSecureFlag();toast("Password turned off")};screen()}}}
         d.setOnDismissListener{cur.text.clear()};d.show()
     }
-    private fun securityPanel():LinearLayout{val p=panel("Security",if(pinStore.enabled)"Your password protects access to this encrypted catalogue. An active crawler can keep indexing while the screen is locked." else "The encrypted database uses a catalogue key protected by Android Keystore. Hardware support varies by device. Turn on a password to lock the app as well.")
+    private fun securityPanel():LinearLayout{val p=panel("Security",if(pinStore.enabled)"Your password locks the app. The crawler keeps indexing while it is locked. The catalogue is kept in the app's private storage, which other apps can't read, and is protected by your phone's own encryption." else "The catalogue is kept in the app's private storage, which other apps can't read, and is protected by your phone's own encryption. Turn on a password to lock the app.")
         add(p,button(if(pinStore.enabled)"Change password" else "Turn on password",false){configurePassword()})
         if(pinStore.enabled){val times=linkedMapOf("Immediately" to 0L,"30 seconds" to 30_000L,"1 minute" to 60_000L,"5 minutes" to 300_000L);val current=times.entries.firstOrNull{it.value==pinStore.timeout}?.key?:"30 seconds";add(p,button("Auto-lock: $current",false){choose("Lock after leaving the app",times.keys.toList()){pinStore.setTimeout(times[it]!!);screen()}})
             if(LockStore.biometricAvailable(this)){add(p,Switch(this).apply{setText(R.string.allow_biometrics);setTextColor(white);isChecked=pinStore.biometric;setOnCheckedChangeListener{_,v->if(v==pinStore.biometric)return@setOnCheckedChangeListener;if(v)CatalogueBiometrics.enroll(this@MainActivity){e->toast(e?:"Fingerprint or face unlock turned on");screen()} else {toast(if(CatalogueBiometrics.forget(this@MainActivity))"Fingerprint or face unlock turned off" else "Unable to confirm removal. Please retry.");screen()}}})}else add(p,text("Fingerprint or face unlock isn't set up on this phone. Your password still works.",13,muted))
@@ -598,7 +615,7 @@ class MainActivity : Activity() {
                 },false){resetScreen();refreshAfterUnlock=true;showAfterOpening()}}.show()});add(content,data)
         val backups=panel("Encrypted backup","Encrypt up to 2,000,000 entries and supported settings with a passphrase. Save a new file and keep your previous copy until verified. Allow free space for a temporary encrypted copy.");add(backups,button("Create encrypted backup"){createDocument(45,"application/octet-stream","DHTCrawler_${System.currentTimeMillis()}.dhtbackup")});add(backups,button("Restore encrypted backup",false){try{startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="*/*";addCategory(Intent.CATEGORY_OPENABLE)},46)}catch(_:ActivityNotFoundException){toast("No document picker available.")}});add(content,backups)
         val diagnostics=panel("Diagnostics","Database storage: ${formatSize(db.databaseBytes())}\nNo remote diagnostics or peer addresses are stored.");add(diagnostics,button("Check database health",false){runTask("Checking local database",{_->db.quickCheck()}){r->dialogBuilder().setTitle("Database health").setMessage(if(r=="ok")"SQLite integrity check passed." else "SQLite reported: $r").setPositiveButton("OK",null).show()}});add(diagnostics,button("Clear stale availability reports",false){dialogBuilder().setTitle("Clear older availability reports?").setMessage("Only reports over 24 hours old will be removed. Catalogue entries and favourites will remain.").setNegativeButton("Cancel",null).setPositiveButton("Clear"){_,_->runTask("Clearing stale reports",{_->db.clearStaleReports()}){count->toast("Cleared $count stale reports");screen()}}.show()});add(content,diagnostics)
-        val about=panel("About","DHT Crawler Pro ${TorusApps.installedVersionName(this)}\nDeveloped by Jonathan Jackson © 2026\nBased on DHT Crawler Pro by Jonathan Jackson – torusapps.com. Free software under GPL-3.0.\nPrivacy by design\nCheck for updates reads the public app list on torusapps.com and checks its signature. Nothing about you or your catalogue is sent, and nothing is downloaded.\nThe viewer in database backups uses sql.js (MIT licence). The encrypted catalogue uses SQLCipher Community Edition (© Zetetic LLC, BSD-style licence) and AndroidX SQLite (Apache 2.0).");add(about,button("Website",false){external(TorusApps.PAGE)});add(about,button("Check for updates",false){checkForUpdate()});add(about,button("More apps",false){external(TorusApps.HOME)});add(about,button("Privacy policy",false){external("https://torusapps.com/dhtcrawlerpro/privacy/")});add(about,button("Email hello@torusapps.com",false){try{startActivity(Intent(Intent.ACTION_SENDTO,Uri.parse("mailto:hello@torusapps.com")))}catch(_:ActivityNotFoundException){toast("No email app available")}});add(about,button("Open source (GPL-3.0): view source and licence",false){external("https://github.com/CustomGPTer/dhtcrawlerpro")});add(content,about)
+        val about=panel("About","DHT Crawler Pro ${TorusApps.installedVersionName(this)}\nDeveloped by Jonathan Jackson © 2026\nBased on DHT Crawler Pro by Jonathan Jackson – torusapps.com. Free software under GPL-3.0.\nPrivacy by design\nCheck for updates reads the public app list on torusapps.com and checks its signature. Nothing about you or your catalogue is sent, and nothing is downloaded.\nThe viewer in database backups uses sql.js (MIT licence). The catalogue database uses SQLCipher Community Edition (© Zetetic LLC, BSD-style licence) and AndroidX SQLite (Apache 2.0).");add(about,button("Website",false){external(TorusApps.PAGE)});add(about,button("Check for updates",false){checkForUpdate()});add(about,button("More apps",false){external(TorusApps.HOME)});add(about,button("Privacy policy",false){external("https://torusapps.com/dhtcrawlerpro/privacy/")});add(about,button("Email hello@torusapps.com",false){try{startActivity(Intent(Intent.ACTION_SENDTO,Uri.parse("mailto:hello@torusapps.com")))}catch(_:ActivityNotFoundException){toast("No email app available")}});add(about,button("Open source (GPL-3.0): view source and licence",false){external("https://github.com/CustomGPTer/dhtcrawlerpro")});add(content,about)
     }
     private var translateJob:Runnable?=null
     private fun translationLine():String{val counts=db.translationCounts();val parts=TranslationPacks.packs.mapNotNull{p->counts[p.lang]?.let{(done,waiting)->String.format(Locale.UK,"%s %,d translated%s",p.label,done,if(waiting>0)String.format(Locale.UK,", %,d waiting",waiting) else "")}};val live=TranslationWorker.status;return (listOfNotNull(live.ifEmpty{null})+parts.ifEmpty{listOf("No Russian, Chinese or Japanese titles found yet.")}).joinToString("\n")}
@@ -643,8 +660,6 @@ class MainActivity : Activity() {
         val job=object:Runnable{override fun run(){if(page!=0||!foreground||isFinishing||isDestroyed)return;status.text=CrawlerState.line(this@MainActivity);numbers.text=CrawlerState.numbers(this@MainActivity);if(++ticks%2==0&&!listExecutor.isShutdown)listExecutor.execute{val n=try{db.count()}catch(_:Exception){-1};if(n>=0)runOnUiThread{total.text=String.format(Locale.UK,"%,d",n)}};handler.postDelayed(this,1500)}}
         liveJob=job;handler.postDelayed(job,1500);return p
     }
-    /** Creates the holding store's keys and adds anything found while locked. Off the UI thread. */
-    private fun mergeHeld(){val app=applicationContext;Thread{try{if(CatalogueKey.passwordOn(app)&&CrawlInbox.enabled(app))CrawlInbox.ensureKeys(app)}catch(_:Exception){};val n=try{CrawlerService.mergeHeld(app)}catch(_:Exception){0};if(n>0)runOnUiThread{if(!isFinishing&&!isDestroyed&&foreground&&!lockDue()){toast(String.format(Locale.UK,"Added %,d new entries found while the app was locked",n));screen()}}}.apply{name="held-merge";isDaemon=true}.start()}
     private fun toggleCrawler(on:Boolean){
         if(!on){CrawlerService.stop(this);toast("Stopping the background crawler…");screen();return}
         if(CrawlerService.stopping){toast("Wait for the crawler to finish stopping.");screen();return}
@@ -679,8 +694,7 @@ class MainActivity : Activity() {
         add(p,text("More nodes covers more of the DHT, so the crawler finds more torrents. It uses a little more memory (about 15 MB at 50,000 and 30 MB at 100,000), not more data. The table fills over the first few minutes of each run. Ultra works best with 50,000 or more.",12,muted),2)
         add(p,text("Gentle uses the least battery and data. Normal suits most phones. Fast and Extra fast find more torrents but work the phone, battery and connection harder; Extra fast is best on Wi-Fi while charging. Ultra (Pro) is the fastest: it can use several GB a day, so by default it only runs on Wi-Fi while charging and drops to Extra fast otherwise. Wi-Fi modes wait for a confirmed Wi-Fi route, including underneath a VPN. Cellular requires Any allowed connection. Metered access also needs permission above.",12,muted),4)
         add(p,crawlerSwitch(R.string.crawl_vpn_only,"crawlVpnOnly",false));add(p,crawlerSwitch(R.string.crawl_pause_saver,"crawlPauseSaver",true));add(p,crawlerSwitch(R.string.crawl_skip_adult,"crawlSkipAdult",true));add(p,crawlerSwitch(R.string.crawl_skip_blocked,"crawlSkipBlocked",true))
-        add(p,crawlerSwitch(R.string.crawl_while_locked,"crawlWhileLocked",true))
-        add(p,text("With a password set, the crawler keeps going while the app is locked. What it finds is encrypted on the phone straight away, using a key that only your password or fingerprint can open, and is added to your catalogue when you next unlock. Duplicates and blocked keywords are removed then. Up to 256 MB is held; if that fills, crawling pauses until you unlock.",12,muted),4)
+        add(p,text("The crawler keeps going whether the app is open, closed or locked, and saves what it finds straight into your catalogue.",12,muted),4)
         add(p,text("The VPN switch covers crawling and one-off DHT checks. A session that uses a VPN pauses if protection is lost. To allow a direct crawl, disable this switch, stop, then explicitly restart without a VPN.",12,muted),4)
         add(p,button(String.format(Locale.UK,"Keep up to %,d crawled entries",CrawlerSettings.limit(this)),false){val labels=CrawlerSettings.limits.map{String.format(Locale.UK,"%,d entries",it)};choose("Crawler storage limit",labels){l->prefs.edit().putInt("crawlLimit",CrawlerSettings.limits[labels.indexOf(l)]).apply();screen()}})
         add(p,text("At 500,000 entries the catalogue takes about 1–3 GB. When the limit is reached, entries with zero seeds and zero peers go first, then unknown reports and finally positive reports, oldest first. Favourites, your own imports and anything matching a saved search with search words are kept (unless saved searches alone would push the catalogue more than 10% over the limit).",12,muted),4)

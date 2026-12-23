@@ -43,7 +43,7 @@ class UnlockActivity:Activity(){
         val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;gravity=Gravity.CENTER;setPadding(dp(30),dp(40),dp(30),dp(30))};wrapper.addView(root,FrameLayout.LayoutParams(-1,-2));setContentView(wrapper)
         val icon=ImageView(this).apply{setImageResource(R.drawable.icon);contentDescription="DHT Crawler Pro"};root.addView(icon,LinearLayout.LayoutParams(dp(96),dp(96)))
         fun add(v:android.view.View,margin:Int=12){root.addView(v,LinearLayout.LayoutParams(-1,-2).apply{topMargin=dp(margin)})}
-        add(text("DHT Crawler Pro",31,white,true),16);add(text("Catalogue locked",18,cyan,true),2);add(text("Enter your password to unlock your encrypted catalogue.",15,muted),14)
+        add(text("DHT Crawler Pro",31,white,true),16);add(text("Catalogue locked",18,cyan,true),2);add(text("Enter your password to unlock the app.",15,muted),14)
         input=EditText(this).apply{hint="Password";setTextColor(white);setHintTextColor(muted);inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD;filters=arrayOf(InputFilter.LengthFilter(256));imeOptions=EditorInfo.IME_ACTION_DONE;gravity=Gravity.CENTER;textSize=21f;isSingleLine=true;setPadding(dp(18),dp(12),dp(18),dp(12));background=GradientDrawable().apply{setColor(Color.rgb(17,31,50));cornerRadius=dp(18).toFloat();setStroke(dp(1),Color.rgb(42,79,99))}};add(PasswordBox.wrap(input,muted,centred=true),24)
         status=text("",14,muted);add(status,6)
         submit=Button(this).apply{setText(R.string.unlock);setTextColor(navy);isAllCaps=false;textSize=17f;background=GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,intArrayOf(cyan,green)).apply{cornerRadius=dp(18).toFloat()};minHeight=dp(54);setOnClickListener{verify()}};add(submit)
