@@ -181,7 +181,9 @@ object CatalogueKey {
         private set
     fun isCurrent(session: Long): Boolean = !erasing && dek != null && generation == session
     private var challenge: String? = null
-    private var ticket: String? = null
+    @Volatile private var ticket: String? = null
+    /** An unlock has succeeded and the activity has not collected its result yet. */
+    val unlockPending: Boolean get() = ticket != null
     private const val TICKET = "uk.jj.dhtcrawlerpro.authenticated"
 
     private fun openSession(c: Context, k: ByteArray, locked: Boolean) {
@@ -368,6 +370,7 @@ object CatalogueKey {
             step { CrawlerService.discardAndStop(c); true }
             step { onErase(c); true }
             step { synchronized(this) { closeSession() }; true }
+            step { CrawlInbox.erase(c) }
             step { Exporter.cleanup(c) }
             step { SecureSearchPrefs.erase(c) }
             step { c.getSystemService(NotificationManager::class.java).cancelAll(); true }

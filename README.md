@@ -37,6 +37,7 @@ Without a `keystore.properties` file the build is left unsigned. The last line c
 - **Key sealed in your phone's security chip.** If the catalogue file is copied off the phone, it can't be opened.
 - **Vault-strength password.** Optional, checked with Argon2id, with growing waits after wrong guesses, an optional erase after 10, and fingerprint or face unlock.
 - **Encrypted connections only.** Unencrypted (http://) traffic is blocked, and there's an optional VPN-only mode.
+- **Locked means locked.** While the app is locked, the catalogue key is cleared from memory. Anything the crawler finds is encrypted before it is saved and can't be read until you unlock.
 - **Passphrase-encrypted backups.** Move your catalogue to another phone without exposing it.
 - **Checked, not claimed.** No adverts, no trackers, no analytics, no account. The [X-ray on torusapps.com](https://torusapps.com/dhtcrawlerpro/) gives DHT Crawler Pro a privacy score of 97 (Excellent).
 
@@ -50,6 +51,7 @@ Everything in DHT Crawler, plus an Ultra crawler speed, room for 500,000 entries
 - **Room for 500,000:** The storage limit starts at 500,000 entries. When it is full, dead entries (no seeds reported) go first, oldest first. Favourites, your own imports and matches for saved searches with search words are kept.
 - **Always encrypted:** The whole catalogue is encrypted with SQLCipher (AES-256). Its key is sealed in your phone's security chip, so the catalogue can't be read if it is copied off the phone.
 - **Optional password:** Off until you turn it on. Checked with Argon2id like the Torus File Manager vault, with growing waits after wrong guesses, an optional erase after 10, and fingerprint or face unlock.
+- **Keeps crawling while locked:** With a password set, the crawler carries on while the app is locked. New finds are encrypted on the phone straight away with a key only your password or fingerprint can open, and join your catalogue when you next unlock. The catalogue key is cleared from memory while locked.
 - **Searches more of the DHT:** The DHT nodes slider goes up to 100,000, so Ultra has more of the network to sample.
 
 ### Finding

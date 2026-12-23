@@ -13,6 +13,7 @@
     <string name="crawl_skip_adult">Skip adult content</string>
     <string name="translate_titles">Translate Russian, Chinese and Japanese titles to English</string>
     <string name="translate_show">Show English under foreign titles</string>
+    <string name="crawl_while_locked">Keep crawling while the app is locked</string>
     <string name="crawl_skip_blocked">Don\'t save entries with blocked keywords</string>
     <string name="clean_titles">Clean up titles</string>
     <string name="group_versions">Group versions of the same title</string>

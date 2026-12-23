@@ -163,6 +163,7 @@ class MainActivity : Activity() {
         SearchIndexer.kick(this)
         TranslationWorker.kick(this)
         listExecutor.execute{if(CatalogueKey.isCurrent(opened.session))SearchAlerts.check(applicationContext,true)}
+        mergeHeld()
         if(!prefs.getBoolean("onboard",false)){onboarding();return}
         incomingAlert?.let{token->incomingAlert=null;openPreset(token);refreshAfterUnlock=true}
         if(pendingDocument!=null||refreshAfterUnlock||(!fileJob&&dialogs.none{it.isShowing})){
@@ -548,7 +549,7 @@ class MainActivity : Activity() {
         val old=passwordField("Current password");val pw=passwordField("New password (at least ${CatalogueKey.MIN_PASSWORD} characters)");val confirm=passwordField("Confirm new password");if(changing)form.addView(pwBox(old));add(form,pwBox(pw),if(changing)8 else 0);add(form,pwBox(confirm))
         val d=dialogBuilder().setTitle(if(changing)"Change password" else "Turn on password").setMessage("Your catalogue is already encrypted and tied to this phone. A password adds a lock: nothing in the catalogue can be read until it is entered. It is checked with Argon2id, and wrong guesses make you wait longer each time.\n\nUse a long, unique passphrase. It can't be recovered: if you forget it and can't use fingerprint or face unlock, the catalogue is lost.").setView(form).setNegativeButton("Cancel",null).setPositiveButton("Save",null).create()
         d.setOnShowListener{d.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{val a=chars(pw);val b=chars(confirm);if(a.size<CatalogueKey.MIN_PASSWORD||!a.contentEquals(b)){pw.error="Enter matching passwords of at least ${CatalogueKey.MIN_PASSWORD} characters";a.fill('\u0000');b.fill('\u0000');return@setOnClickListener};b.fill('\u0000');val o=chars(old);old.text.clear();pw.text.clear();confirm.text.clear();d.dismiss()
-            runTask(if(changing)"Changing your password" else "Protecting your catalogue",{_->try{if(changing)CatalogueKey.changePassword(this,o,a) else CatalogueKey.setPassword(this,a);null}catch(e:CatalogueGuard.Erased){throw e}catch(e:CatalogueKey.EraseFailed){throw e}catch(e:Exception){e.message?:"Unable to save the password"}finally{a.fill('\u0000');o.fill('\u0000')}},false){err->if(err!=null)toast(err) else {unlocked=true;updateSecureFlag();toast(if(changing)"Password changed" else "Password turned on");if(!changing&&LockStore.biometricAvailable(this))offerBiometrics()};screen()}}}
+            runTask(if(changing)"Changing your password" else "Protecting your catalogue",{_->try{if(changing)CatalogueKey.changePassword(this,o,a) else{CatalogueKey.setPassword(this,a);runCatching{CrawlInbox.ensureKeys(this)}};null}catch(e:CatalogueGuard.Erased){throw e}catch(e:CatalogueKey.EraseFailed){throw e}catch(e:Exception){e.message?:"Unable to save the password"}finally{a.fill('\u0000');o.fill('\u0000')}},false){err->if(err!=null)toast(err) else {unlocked=true;updateSecureFlag();toast(if(changing)"Password changed" else "Password turned on");if(!changing&&LockStore.biometricAvailable(this))offerBiometrics()};screen()}}}
         d.setOnDismissListener{old.text.clear();pw.text.clear();confirm.text.clear()};d.show()
     }
     private fun offerBiometrics(){dialogBuilder().setTitle("Use fingerprint or face too?").setMessage("You can unlock with your fingerprint or face instead of typing the password. Your password still works, and is needed if a new fingerprint or face is added to the phone.").setNegativeButton("Not now",null).setPositiveButton("Turn on"){_,_->CatalogueBiometrics.enroll(this){e->toast(e?:"Fingerprint or face unlock turned on");screen()}}.show()}
@@ -588,6 +589,7 @@ class MainActivity : Activity() {
                 refreshAfterUnlock=true
                 runTask("Clearing the catalogue",{_->
                     CrawlerService.discardAndStop(this)
+                    check(CrawlInbox.discard(this)){"Could not remove entries found while locked. Please retry."}
                     synchronized(Presets){
                         opened.clear()
                         check(SecureSearchPrefs.erase(this)){"Could not confirm removal of search data. Please retry."}
@@ -641,6 +643,8 @@ class MainActivity : Activity() {
         val job=object:Runnable{override fun run(){if(page!=0||!foreground||isFinishing||isDestroyed)return;status.text=CrawlerState.line(this@MainActivity);numbers.text=CrawlerState.numbers(this@MainActivity);if(++ticks%2==0&&!listExecutor.isShutdown)listExecutor.execute{val n=try{db.count()}catch(_:Exception){-1};if(n>=0)runOnUiThread{total.text=String.format(Locale.UK,"%,d",n)}};handler.postDelayed(this,1500)}}
         liveJob=job;handler.postDelayed(job,1500);return p
     }
+    /** Creates the holding store's keys and adds anything found while locked. Off the UI thread. */
+    private fun mergeHeld(){val app=applicationContext;Thread{try{if(CatalogueKey.passwordOn(app)&&CrawlInbox.enabled(app))CrawlInbox.ensureKeys(app)}catch(_:Exception){};val n=try{CrawlerService.mergeHeld(app)}catch(_:Exception){0};if(n>0)runOnUiThread{if(!isFinishing&&!isDestroyed&&foreground&&!lockDue()){toast(String.format(Locale.UK,"Added %,d new entries found while the app was locked",n));screen()}}}.apply{name="held-merge";isDaemon=true}.start()}
     private fun toggleCrawler(on:Boolean){
         if(!on){CrawlerService.stop(this);toast("Stopping the background crawler…");screen();return}
         if(CrawlerService.stopping){toast("Wait for the crawler to finish stopping.");screen();return}
@@ -675,6 +679,8 @@ class MainActivity : Activity() {
         add(p,text("More nodes covers more of the DHT, so the crawler finds more torrents. It uses a little more memory (about 15 MB at 50,000 and 30 MB at 100,000), not more data. The table fills over the first few minutes of each run. Ultra works best with 50,000 or more.",12,muted),2)
         add(p,text("Gentle uses the least battery and data. Normal suits most phones. Fast and Extra fast find more torrents but work the phone, battery and connection harder; Extra fast is best on Wi-Fi while charging. Ultra (Pro) is the fastest: it can use several GB a day, so by default it only runs on Wi-Fi while charging and drops to Extra fast otherwise. Wi-Fi modes wait for a confirmed Wi-Fi route, including underneath a VPN. Cellular requires Any allowed connection. Metered access also needs permission above.",12,muted),4)
         add(p,crawlerSwitch(R.string.crawl_vpn_only,"crawlVpnOnly",false));add(p,crawlerSwitch(R.string.crawl_pause_saver,"crawlPauseSaver",true));add(p,crawlerSwitch(R.string.crawl_skip_adult,"crawlSkipAdult",true));add(p,crawlerSwitch(R.string.crawl_skip_blocked,"crawlSkipBlocked",true))
+        add(p,crawlerSwitch(R.string.crawl_while_locked,"crawlWhileLocked",true))
+        add(p,text("With a password set, the crawler keeps going while the app is locked. What it finds is encrypted on the phone straight away, using a key that only your password or fingerprint can open, and is added to your catalogue when you next unlock. Duplicates and blocked keywords are removed then. Up to 256 MB is held; if that fills, crawling pauses until you unlock.",12,muted),4)
         add(p,text("The VPN switch covers crawling and one-off DHT checks. A session that uses a VPN pauses if protection is lost. To allow a direct crawl, disable this switch, stop, then explicitly restart without a VPN.",12,muted),4)
         add(p,button(String.format(Locale.UK,"Keep up to %,d crawled entries",CrawlerSettings.limit(this)),false){val labels=CrawlerSettings.limits.map{String.format(Locale.UK,"%,d entries",it)};choose("Crawler storage limit",labels){l->prefs.edit().putInt("crawlLimit",CrawlerSettings.limits[labels.indexOf(l)]).apply();screen()}})
         add(p,text("At 500,000 entries the catalogue takes about 1–3 GB. When the limit is reached, entries with zero seeds and zero peers go first, then unknown reports and finally positive reports, oldest first. Favourites, your own imports and anything matching a saved search with search words are kept (unless saved searches alone would push the catalogue more than 10% over the limit).",12,muted),4)
@@ -683,7 +689,7 @@ class MainActivity : Activity() {
         val exempt=batteryExempt();add(p,text(if(exempt)"Battery use: unrestricted. Crawling carries on with the screen off." else "Battery use: optimised. Android may pause crawling while the screen is off.",13,if(exempt)green else muted))
         if(!exempt)add(p,button("Allow unrestricted battery use",false){requestBatteryExemption()})
         add(p,text(String.format(Locale.UK,"Found today %,d · found in total %,d · data today %s",CrawlerState.savedToday(this),CrawlerState.savedTotal(this),CrawlerState.size(CrawlerState.bytesToday(this))),13,cyan))
-        add(p,button("Remove crawled entries",false){dialogBuilder().setTitle("Remove crawled entries?").setMessage("Everything the crawler added will be removed, except entries you have marked as favourites. Your own imports are not affected.").setNegativeButton("Cancel",null).setPositiveButton("Remove"){_,_->runTask("Removing crawled entries",{_->CrawlerService.withoutPendingSaves(this){db.clearCrawled()}}){n->toast(String.format(Locale.UK,"Removed %,d crawled entries",n));screen()}}.show()})
+        add(p,button("Remove crawled entries",false){dialogBuilder().setTitle("Remove crawled entries?").setMessage("Everything the crawler added will be removed, except entries you have marked as favourites. Your own imports are not affected.").setNegativeButton("Cancel",null).setPositiveButton("Remove"){_,_->runTask("Removing crawled entries",{_->CrawlerService.withoutPendingSaves(this){check(CrawlInbox.discard(this)){"Could not remove entries found while locked. Please retry."};db.clearCrawled()}}){n->toast(String.format(Locale.UK,"Removed %,d crawled entries",n));screen()}}.show()})
         add(content,p)
     }
     private fun chooseSpeed(){choose("Crawler speed",CrawlerSettings.speeds.values.toList()){label->val key=CrawlerSettings.speeds.entries.first{it.value==label}.key

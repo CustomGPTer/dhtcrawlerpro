@@ -1,8 +1,8 @@
-# DHT Crawler Pro 1.0.6
+# DHT Crawler Pro 1.0.7
 
 Developed by Jonathan Jackson © 2026 · [torusapps.com](https://torusapps.com/dhtcrawlerpro/)
 
-Revision 6, version code 7, application ID `uk.jj.dhtcrawlerpro`. Android 10 and later. The Java/Kotlin namespace remains `uk.jj.dhtcrawler`. The package and release certificate must remain unchanged for an in-place update.
+Revision 7, version code 8, application ID `uk.jj.dhtcrawlerpro`. Android 10 and later. The Java/Kotlin namespace remains `uk.jj.dhtcrawler`. The package and release certificate must remain unchanged for an in-place update.
 
 ## Building the app
 
@@ -16,12 +16,13 @@ The ARM64 translation engine is prebuilt. Its JNI source and rebuild script are 
 
 * DHT requests and peer exchanges are public. Switch on the VPN requirement to block both crawling and manual lookups without a suitable VPN. Network transport, metering and charging are separate decisions. An unknown VPN underlay cannot satisfy Wi-Fi only. The daily traffic counter is an estimate for cellular, metered and unidentified crawler routes. It excludes DNS, network overhead, external clients and one-off checks.
 * Private torrents have no public DHT checks or magnet links. Older file imports with no privacy flag are restricted. Reimport the original .torrent to verify. A magnet alone cannot prove an item's private status. Public trackers are optional. Hand private torrents to a trusted client using the original file.
+* With a password set, the crawler keeps working while the app is locked. It releases the catalogue key and writes new finds to an encrypted holding store (crawl-inbox in app storage) that only the unlocked catalogue can read. Batches merge when the app is next unlocked, with duplicate and blocked-keyword checks applied then. The store holds up to 256 MB; crawling pauses when it fills. Its keys are created at the first unlock after updating. It can be switched off under Crawler settings.
 * Search settings migrate when the catalogue key is first available. Full clear stops the crawler and removes the index, favourites, searches, history and keyword filters. It preserves the existing lock and other preferences. A confirmed reset also removes the local key and lock. Files exported elsewhere survive both operations.
 * Schema 6 preserves file counts, last lookup attempts, privacy flags and alert progress. Filtering sees the complete new torrent file list before a 250,000-character whole-filename storage limit. Older truncated lists cannot be reconstructed. The results card and details distinguish a partial list. CSV includes all retained names. HTML previews up to 2,000 characters per entry. The PC ZIP includes an offline viewer with full stored-name search.
 * New encrypted backups support up to 2,000,000 entries. Keep enough free space for an encrypted temporary file and for a database transaction when restoring. Check the preview before merging. Existing rows keep their data and can gain stronger privacy restrictions. Restoring settings stops crawling. Saved searches use a new alert baseline on the destination. Credentials, persistent start permission and external files do not transfer. Legacy encrypted backups remain readable, with only the data they originally contained.
 
 ## Tests and licensing
 
-The tests directory contains standalone JVM regression programs. Use the release classes, Kotlin runtime, Android compile stubs and SQLite JDBC 3.49.1.0 for the SQL tests. The network fixtures use local simulated peers. BackupStreamingTest.kt needs about 170 MB of temporary disk space. Its embedded old-format data and passphrase are synthetic.
+The tests directory contains standalone JVM regression programs. Use the release classes, Kotlin runtime, Android compile stubs and SQLite JDBC 3.49.1.0 for the SQL tests. The network fixtures use local simulated peers. InboxTest.java covers the holding store's encryption. tests/inbox-store holds a storage test that runs the real key and holding store code against small test stand-ins for Android's Context and Intent placed ahead of the Android stubs on the classpath, with the SQLCipher and AndroidX SQLite classes added. BackupStreamingTest.kt needs about 170 MB of temporary disk space. Its embedded old-format data and passphrase are synthetic.
 
 GPL-3.0-only with the terms in NOTICE and LICENSE. The app includes the Kotlin standard library and AndroidX SQLite (Apache 2.0), SQLCipher Community 4.17.0 (Zetetic BSD-style licence) and sql.js (MIT, see app/src/main/assets/sqljs/LICENSE.txt). The native translation code and its dependencies retain their own licences. See native/build-native.sh for the pinned source and build.

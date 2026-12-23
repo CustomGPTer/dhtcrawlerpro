@@ -1,4 +1,4 @@
-# DHT Crawler Pro 1.0.6 security notes
+# DHT Crawler Pro 1.0.7 security notes
 
 ## Network access
 
@@ -8,16 +8,8 @@ The application checks for updates on request using HTTPS and verifies a signed 
 
 ## Local data
 
-SQLCipher protects the local catalogue. Android Keystore protects its key, with hardware support depending on the phone. Setting a password adds a password-derived wrap and enables protected windows. Strong biometric unlock is optional on supported devices. An active crawler can continue indexing after the UI locks. A stopped or paused service relinquishes that access. The phone must be unlocked in the app before restarting password-protected work.
+SQLCipher protects the local catalogue. Android Keystore protects its key, with hardware support depending on the phone. Setting a password adds a password-derived wrap and enables protected windows. Strong biometric unlock is optional on supported devices. With a password set, the crawler can keep working while the app is locked without holding the catalogue key. Within about a second of the app locking, the crawler releases the key and writes new finds to a separate holding store. Each batch is encrypted in memory with a fresh AES-256-GCM key, which is itself encrypted to an RSA-3072 OAEP (SHA-256) public key, before anything is written. The matching private key is stored encrypted with a key derived from the catalogue key and sealed with Android Keystore, so batches cannot be read until the catalogue is unlocked. Batch sizes are padded to 16 KB steps. Duplicate checks against the catalogue and blocked keywords are applied when batches are merged after unlocking; adult filtering and private-torrent exclusion apply before storage. Altered or unreadable batches are deleted without being used. The holding store is limited to 256 MB and 4,000 batches, is removed by Clear, Remove crawled entries and a full erase, and is excluded from backups and device transfer. Recent finds exist in app memory for a few seconds before encryption, as they always have. Keys for the holding store are created at the first unlock after installing this version; until then a locked crawler waits as before. Locked crawling can be switched off in crawler settings.
 
 Cloud backup and automatic device transfer are excluded by the app. Encrypted backups use a separate passphrase. The exported PC database ZIP, HTML, CSV and magnet list are unencrypted. Sensitive clipboard marking can limit previews on supporting Android versions. Pasting into another application discloses the link. Removing local data does not remove external copies or guarantee physical erasure of storage cells.
-
-## Check the APK matches this code
-
-Every release is checked: the **Verify release** workflow builds DHT Crawler Pro from this source and compares every file inside the published APK with its own build. The only files allowed to differ are the signature files, which only the original signing key can make. You can run the same check yourself with `.github/verify_apk.py`.
-
-## Reporting a problem
-
-Please email **hello@torusapps.com** with "DHT Crawler Pro security" in the subject, rather than opening a public issue. Confirmed issues are fixed and credited (with your permission) on torusapps.com.
 
 If you report a security issue to hello@torusapps.com, please omit signing material, passwords, private searches and identifying details.
