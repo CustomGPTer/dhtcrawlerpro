@@ -1,4 +1,4 @@
-# DHT Crawler Pro 1.0.8 security notes
+# DHT Crawler Pro 1.0.9 security notes
 
 ## Network access
 

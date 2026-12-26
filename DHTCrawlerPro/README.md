@@ -1,4 +1,4 @@
-# DHT Crawler Pro 1.0.8
+# DHT Crawler Pro 1.0.9
 
 Developed by Jonathan Jackson © 2026 · [torusapps.com](https://torusapps.com/dhtcrawlerpro/)
 

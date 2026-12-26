@@ -37,7 +37,8 @@ class MainActivity : Activity() {
         super.onCreate(state)
         compact=prefs.getBoolean("compact",false)
         unlocked=!pinStore.enabled
-        incomingAlert=intent?.getStringExtra(SearchAlerts.EXTRA_PRESET)
+        // Put back from recent apps or after Android closed the app, the last alert comes again. It has been dealt with.
+        incomingAlert=intent?.takeIf{state==null&&it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY==0}?.getStringExtra(SearchAlerts.EXTRA_PRESET)
         intent?.removeExtra(SearchAlerts.EXTRA_PRESET)
         updateSecureFlag()
         if(android.os.Build.VERSION.SDK_INT<35){window.statusBarColor=navy;window.navigationBarColor=navy}
